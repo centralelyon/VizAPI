@@ -165,6 +165,22 @@ def preview_version(participant: str, version_id: str, body: dict):
         scale = body.get("spacingScale", 1)
         if type(scale) not in (int, float) or not 0.1 <= scale <= 10000:
             raise HTTPException(422, "Invalid zoom scale")
+        if body.get("edits"):
+            from copy import deepcopy
+            from .path_edit import replace_path, set_position
+            from .edit_sessions import core_call, geographic_map
+            state = deepcopy(state)
+            for edit in body["edits"]:
+                if "path" in edit:
+                    replace_path(state, edit["path"])
+                else:
+                    nodes = {n["id"]: n for n in state["shape"]["nodes"]}
+                    for uid, point in edit["positions"].items():
+                        set_position(nodes[uid], point, state["transform"])
+            result = core_call({"op": "render-geometry", "state": state,
+                                "styles": body["styles"], "spacingScale": scale})
+            result["geographicMap"] = geographic_map(document, result.pop("state"))
+            return result
         return version_render(directory, json.dumps(body["styles"], sort_keys=True), scale)
     canvas = document["transitMapCanvas"]
     settings = document.get("transitMapCanvasState", {})

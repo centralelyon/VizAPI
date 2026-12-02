@@ -31,8 +31,9 @@ list(FILTER topo_SRC EXCLUDE REGEX "/tests/")' \
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
-cmake --build build --target octi gtfs2graph topo -j "$BUILD_JOBS"
+cmake --build build --target loom octi gtfs2graph topo -j "$BUILD_JOBS"
 
+cp build/loom /usr/local/bin/loom
 cp build/octi /usr/local/bin/octi
 cp build/gtfs2graph /usr/local/bin/gtfs2graph
 cp build/topo /usr/local/bin/topo

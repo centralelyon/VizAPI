@@ -12,6 +12,34 @@ from fastapi import HTTPException
 SIDES = ('left', 'right', 'bottomLeft', 'bottomRight')
 
 
+def comment_anchor(item):
+    if 'anchors' in item:
+        anchors = item['anchors']
+        if not isinstance(anchors, list) or not anchors:
+            raise HTTPException(422, 'Select at least one comment target')
+        targets = []
+        for anchor in anchors:
+            target = validated_anchor(anchor)
+            if target not in targets:
+                targets.append(target)
+        return {'anchors': targets}
+    anchor = item.get('anchor')
+    if anchor is None:
+        return {}
+    return {'anchor': validated_anchor(anchor)}
+
+
+def validated_anchor(anchor):
+    if not isinstance(anchor, dict) or anchor.get('type') not in ('station', 'path') or not isinstance(anchor.get('id'), str) or not anchor['id']:
+        raise HTTPException(422, 'Invalid comment target')
+    target = {'type': anchor['type'], 'id': anchor['id']}
+    if target['type'] == 'path':
+        if not isinstance(anchor.get('routeId'), str) or not anchor['routeId']:
+            raise HTTPException(422, 'Path comments require a route')
+        target['routeId'] = anchor['routeId']
+    return target
+
+
 def rectangle(start, end):
     if len(start) != 2 or len(end) != 2 or any(type(v) not in (int, float) or not math.isfinite(v) for v in [*start, *end]):
         raise HTTPException(422, 'Two finite comment points are required')
@@ -35,10 +63,11 @@ def display(item, state):
 
 
 def records(conn, sid, state):
-    rows = conn.execute('SELECT data FROM map_comments WHERE session_id=? ORDER BY created, id', (sid,)).fetchall()
+    rows = conn.execute('SELECT data, created FROM map_comments WHERE session_id=? ORDER BY created, id', (sid,)).fetchall()
     items = []
     for index, row in enumerate(rows, 1):
         item = json.loads(row[0])
+        item.setdefault('createdAt', row[1])
         legacy = 'bounds' not in item or 'index' not in item or 'resolved' not in item
         # Read annotations made by the previous version without losing them.
         if 'bounds' not in item:
@@ -74,7 +103,10 @@ def seed(conn, sid, data):
         if key in used:
             raise HTTPException(422, 'Duplicate comment ID')
         used.add(key); indices.add(index)
-        saved = dict(id=key, index=index, side=item['side'], text=item['text'], resolved=bool(item.get('resolved')), bounds=bounds)
+        created = item.get('createdAt')
+        if created is not None and (type(created) not in (int, float) or not math.isfinite(created) or abs(created) > 8.64e12):
+            raise HTTPException(422, 'Invalid comment creation time')
+        saved = dict(id=key, index=index, side=item['side'], text=item['text'], resolved=bool(item.get('resolved')), bounds=bounds, createdAt=created, **comment_anchor(item))
         conn.execute('INSERT INTO map_comments VALUES (?, ?, ?, ?)', (key, sid, time.time(), json.dumps(saved)))
 
     next_index = max(max(indices, default=0)+1, data.get('nextIndex', 1))
@@ -101,7 +133,7 @@ def operate(sessions, body):
             counter = conn.execute('SELECT next_index FROM map_comment_counters WHERE session_id=?', (sid,)).fetchone()
             index = max(max((c['index'] for c in items), default=0)+1, counter[0] if counter else 1)
             saved = dict(id=uuid.uuid4().hex, index=index,
-                         side=side, text=text, resolved=False, bounds=world_bounds(region, state))
+                         side=side, text=text, resolved=False, bounds=world_bounds(region, state), **comment_anchor(body))
             conn.execute('INSERT INTO map_comments VALUES (?, ?, ?, ?)', (saved['id'], sid, time.time(), json.dumps(saved)))
             # Keep numbering monotonic after deletions, without changing edit revision.
             conn.execute('INSERT OR REPLACE INTO map_comment_counters VALUES (?, ?)', (sid, index+1))

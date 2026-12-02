@@ -51,6 +51,11 @@ def convert_input(files, route_ids=None):
             path = Path(directory) / "feed.zip"
             path.write_bytes(files[0][1])
             graph = run_gtfs(path, route_ids or [])
+            types = {str(r["route_id"]): r["route_type"] for r in info["routes"]}
+            for feature in graph["features"]:
+                for line in feature["properties"].get("lines", []):
+                    if str(line["id"]) in types:
+                        line["route_type"] = types[str(line["id"])]
             graph["routeModes"] = {str(r["route_id"]): "rail" if str(r.get("route_type")) in ("2","100","101","102","103","106","109") else "transit" for r in info["routes"]}
             return graph
     trajectory_files = csv_files_from_zip(files[0][1]) if len(files) == 1 and files[0][0].lower().endswith(".zip") else files

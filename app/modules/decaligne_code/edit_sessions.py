@@ -4,7 +4,9 @@ SQLite compare-and-swap permits multiple VizAPI workers. Core/LOOM work runs
 outside the transaction; a concurrent writer wins at most once. Failed commands
 leave the persisted Shape, style, and revision unchanged.
 """
+from .path_edit import replace_path
 from . import timeline, networks, transfers, mega_layout
+from .original_loom import run_original_layout
 from contextlib import contextmanager
 import json
 import logging
@@ -643,11 +645,14 @@ class EditSessions:
             if not deleted:
                 raise HTTPException(409, "Session changed while closing")
             return {"sessionId": sid, "revision": revision, "closed": True}
-            
+
         allowed = ("members", "method", "kind", "rotate", "priorityLevel", "beforeNodeId", "networkId", "cityName", "inputName", "fromNodeId", "toNodeId", "crossingEdit", "spacingScale", "map", "wheelEvents", "viewport", "deltaMode", "preset", "center", "size", "wheelDelta", "edgeIndex", "vertexIndex", "featureId", "from", "to", "nodeId", "nodeIds", "segmentId", "segmentIds", "routeId", "routeIds", "routes", "x", "y", "snap", "orthogonal", "axis", "name", "stationId", "offset", "styles", "style", "bidirectionalRoutes", "points", "pickRadius", "color", "width")
         payload = {k: body[k] for k in allowed if k in body}
         if "stylesPatch" in body: payload["styles"] = transfers.apply(state.get("styles", {}), body["stylesPatch"])
         payload.update(op=operation, state=state)
+        if operation == "replace-path":
+            replace_path(state, body)
+            payload["op"] = "render-geometry"
         if operation in ("mega-layout", "mega-remove"):
             try:
                 if operation == "mega-layout": mega_layout.optimize(state, body)
@@ -657,8 +662,13 @@ class EditSessions:
             payload["op"] = "render-geometry"
         if operation == "restore":
             payload.update(op="replace-map", map=state["original"], obstacles=state["obstacles"])
-        result = self.core(payload)
-        if state.get("transitNetworks",{}).get("composite") and operation in ("move-node","add-station","merge-stations","split-station","draw-route","add-route","apply-regions"):
+        if operation == "loom" and os.environ.get("VIZAPI_ORIGINAL_LOOM") == "1":
+            if state.get("transitNetworks", {}).get("composite"):
+                raise HTTPException(422, "Original LOOM baseline is not yet validated for composite networks")
+            result = run_original_layout(self.core, state)
+        else:
+            result = self.core(payload)
+        if state.get("transitNetworks",{}).get("composite") and operation in ("replace-path","move-node","add-station","merge-stations","split-station","draw-route","add-route","apply-regions"):
             try: mega_layout.validate_edit(result["state"])
             except ValueError as exc: raise HTTPException(422,str(exc)) from exc
         if operation == "loom" and state.get("transitNetworks", {}).get("composite"):

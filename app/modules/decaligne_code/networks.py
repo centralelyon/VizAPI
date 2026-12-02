@@ -106,6 +106,11 @@ def prepare(payload):
             graph.pop('transitMapNetworks')
             graph['city'] = source_city['name']
             graph['routeModes'] = {str(r).removeprefix(old_prefix):mode for r,mode in saved.get('modes', {}).items()}
+            for feature in graph['features']:
+                for line in feature['properties'].get('lines', []):
+                    old_id = old_prefix + str(line.get('id', line.get('label')))
+                    if old_id in saved.get('routeTypes', {}):
+                        line['route_type'] = saved['routeTypes'][old_id]
             imported_levels = {str(n).removeprefix(old_prefix):level for n,level in saved.get('levels', {}).items()}
             imported_ranges = {str(r).removeprefix(old_prefix): [str(n).removeprefix(old_prefix) for n in pair] for r,pair in saved.get('ranges', {}).items()}
             payload['map'] = graph
@@ -122,6 +127,8 @@ def prepare(payload):
             for feature in graph['features']:
                 for route in feature['properties'].get('lines', []):
                     r = str(route.get('id', route.get('label')))
+                    if route.get('route_type') is not None:
+                        meta.setdefault('routeTypes', {})[r] = route['route_type']
                     meta.setdefault('modes', {})[r] = graph.get('routeModes', {}).get(r, graph.get('inputType', 'transit'))
             payload['networkId'] = city['id']
             for r,pair in imported_ranges.items(): meta.setdefault('ranges', {}).setdefault(city['prefix']+r, [city['prefix']+n for n in pair])
@@ -138,7 +145,7 @@ def prepare(payload):
             incoming = graph['transitMapNetworks']
             for city in incoming['cities']:
                 if not any(c['id'] == city['id'] for c in meta['cities']): meta['cities'].append(deepcopy(city))
-            for field in ('routes', 'features', 'orders', 'levels', 'modes', 'ranges'): meta.setdefault(field, {}).update(incoming.get(field, {}))
+            for field in ('routes', 'features', 'orders', 'levels', 'modes', 'ranges', 'routeTypes'): meta.setdefault(field, {}).update(incoming.get(field, {}))
     if op == 'trim-route' and meta.get('modes', {}).get(str(payload['routeId'])) == 'hiking':
         rid = str(payload['routeId'])
         if payload.get('fromNodeId') is None and payload.get('toNodeId') is None:
@@ -149,7 +156,7 @@ def prepare(payload):
     if op == 'update-routes':
         replacements = {str(r['routeId']): str(r['id']) for r in payload['routes']}
         meta['routes'] = {replacements.get(r, r): city for r, city in meta['routes'].items()}
-        for field in ('ranges', 'modes'):
+        for field in ('ranges', 'modes', 'routeTypes'):
             if field in meta: meta[field] = {replacements.get(r, r): value for r, value in meta[field].items()}
     if op == 'station-priorities':
         city = payload.get('networkId')
@@ -215,7 +222,11 @@ def finish(result, payload):
     if not shape: return result
     default = payload.get('networkId') or (meta['cities'][0]['id'] if meta['cities'] else '')
     for old, children in result.get('routeReplacements', {}).items():
-        for child in children: meta['routes'][child['id']] = meta['routes'].get(old, default)
+        for child in children:
+            meta['routes'][child['id']] = meta['routes'].get(old, default)
+            for field in ('modes', 'routeTypes'):
+                if old in meta.get(field, {}):
+                    meta[field][child['id']] = meta[field][old]
     for feature in state.get('obstacles', {}).get('features', []):
         props=feature.setdefault('properties', {})
         owner=props.get('networkId') or default
@@ -223,6 +234,7 @@ def finish(result, payload):
         if props.get('topologyRouteId'): meta['routes'][props['topologyRouteId']]=owner
     for route in shape['routes']:
         route['networkId'] = meta['routes'].setdefault(route['id'], default)
+        route['routeType'] = meta.get('routeTypes', {}).get(route['id'], meta.get('modes', {}).get(route['id']))
         if meta.get('modes', {}).get(route['id'])=='hiking':
             route['reversibleRange'] = True
             route['rangeActive'] = route['id'] in meta.get('ranges', {})

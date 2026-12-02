@@ -20,10 +20,14 @@ class GtfsBusyError(Exception):
 
 
 
-def _read_csv_from_zip(archive, name):
+def _csv_rows(archive, name):
     with archive.open(name) as file:
         text = io.TextIOWrapper(file, encoding="utf-8-sig", newline="")
-        return list(csv.DictReader(text))
+        yield from csv.DictReader(text)
+
+
+def _read_csv_from_zip(archive, name):
+    return list(_csv_rows(archive, name))
 
 
 def _write_csv_to_zip(output_zip, name, rows, fieldnames):
@@ -38,13 +42,34 @@ def _write_csv_to_zip(output_zip, name, rows, fieldnames):
     )
 
 
+def _copy_selected_rows(source, destination, name, key, selected, collect=None):
+    values = set()
+    with source.open(name) as raw, io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as text:
+        reader = csv.reader(text)
+        header = next(reader, None)
+        if not header:
+            return values
+        key_index = header.index(key)
+        value_index = header.index(collect) if collect else None
+        with destination.open(name, "w") as output, io.TextIOWrapper(output, encoding="utf-8", newline="") as filtered:
+            writer = csv.writer(filtered)
+            writer.writerow(header)
+            for row in reader:
+                if row and row[key_index] in selected:
+                    writer.writerow(row)
+                    if collect and row[value_index]:
+                        values.add(row[value_index])
+    return values
+
+
 def filter_gtfs(input_path, output_path, selected_route_ids):
     selected_route_ids = set(str(x) for x in selected_route_ids)
 
-    with zipfile.ZipFile(input_path, "r") as source:
+    with zipfile.ZipFile(input_path, "r") as source, zipfile.ZipFile(
+        output_path, "w", compression=zipfile.ZIP_DEFLATED
+    ) as destination:
         routes = _read_csv_from_zip(source, "routes.txt")
         trips = _read_csv_from_zip(source, "trips.txt")
-        stop_times = _read_csv_from_zip(source, "stop_times.txt")
         stops = _read_csv_from_zip(source, "stops.txt")
 
         # 1. routes
@@ -81,16 +106,10 @@ def filter_gtfs(input_path, output_path, selected_route_ids):
         }
 
         # 3. stop_times
-        filtered_stop_times = [
-            row for row in stop_times
-            if row.get("trip_id") in trip_ids
-        ]
-
-        stop_ids = {
-            row.get("stop_id")
-            for row in filtered_stop_times
-            if row.get("stop_id")
-        }
+        stop_ids = _copy_selected_rows(
+            source, destination, "stop_times.txt", "trip_id", trip_ids, collect="stop_id"
+        )
+        streamed = {"stop_times.txt"}
 
         stop_by_id = {
             row.get("stop_id"): row
@@ -181,7 +200,6 @@ def filter_gtfs(input_path, output_path, selected_route_ids):
         replacements = {
             "routes.txt": filtered_routes,
             "trips.txt": filtered_trips,
-            "stop_times.txt": filtered_stop_times,
             "stops.txt": filtered_stops,
         }
         if pathways:
@@ -221,11 +239,8 @@ def filter_gtfs(input_path, output_path, selected_route_ids):
 
         # Optional files that also depend on the selected network
         if "shapes.txt" in source.namelist():
-            shapes = _read_csv_from_zip(source, "shapes.txt")
-            replacements["shapes.txt"] = [
-                row for row in shapes
-                if row.get("shape_id") in shape_ids
-            ]
+            _copy_selected_rows(source, destination, "shapes.txt", "shape_id", shape_ids)
+            streamed.add("shapes.txt")
 
         if "frequencies.txt" in source.namelist():
             frequencies = _read_csv_from_zip(source, "frequencies.txt")
@@ -257,38 +272,33 @@ def filter_gtfs(input_path, output_path, selected_route_ids):
                 if row.get("service_id") in service_ids
             ]
 
-        with zipfile.ZipFile(
-            output_path,
-            "w",
-            compression=zipfile.ZIP_DEFLATED,
-        ) as destination:
+        for info in source.infolist():
+            name = info.filename
+            if name in streamed:
+                continue
 
-            for info in source.infolist():
-                name = info.filename
+            if name in replacements:
+                rows = replacements[name]
 
-                if name in replacements:
-                    rows = replacements[name]
+                # Preserve original columns
+                with source.open(name) as stream:
+                    with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as text:
+                        fieldnames = next(csv.reader(text), None)
+                if not fieldnames:
+                    continue
 
-                    # Preserve original columns
-                    original_rows = _read_csv_from_zip(source, name)
+                _write_csv_to_zip(
+                    destination,
+                    name,
+                    rows,
+                    fieldnames,
+                )
 
-                    if original_rows:
-                        fieldnames = list(original_rows[0].keys())
-                    else:
-                        continue
-
-                    _write_csv_to_zip(
-                        destination,
-                        name,
-                        rows,
-                        fieldnames,
-                    )
-
-                else:
-                    destination.writestr(
-                        info,
-                        source.read(name),
-                    )
+            else:
+                destination.writestr(
+                    info,
+                    source.read(name),
+                )
 
 
 def list_gtfs_routes(path):
@@ -323,7 +333,7 @@ def list_gtfs_routes(path):
                     first_trip.setdefault(trip["route_id"], trip["trip_id"])
                 route_by_trip = {trip: route for route, trip in first_trip.items()}
                 termini = {}
-                for stop in _read_csv_from_zip(archive, "stop_times.txt"):
+                for stop in _csv_rows(archive, "stop_times.txt"):
                     route = route_by_trip.get(stop["trip_id"])
                     if route is None:
                         continue

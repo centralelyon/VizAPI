@@ -24,7 +24,7 @@ step('river-second-start','Draw','Saône','Click Draw line feature again for the
 step('river-second','Draw','Saône','Click the numbered points, then press Enter.',MAP,'operation',operation='draw-line-feature',gesture='draw')
 step('comment-open','Comments','Comments','Expand the Comments panel.','.commentsDockToggle','field',field='commentOpen',value=True)
 step('comment-mode','Comments','Comment mode','Click Comments to enable comment mode.','.commentsPanel > button','field',field='commentMode',value=True)
-step('comment-draw','Comments','Mark an area','Drag a rectangle around a station on the canvas.',MAP,'field',field='commentDraft',value=True,gesture='drag')
+step('comment-draw','Comments','Select a target','Click a station or the bounding box of a path between stations.',MAP,'field',field='commentDraft',value=True)
 step('comment-save','Comments','Write a comment','Enter a comment, then click OK.','.commentModal form','field',field='commentCount',value=1)
 
 
