@@ -44,6 +44,8 @@ OPERATIONS = (
     "render-geometry", "viewport-geometry", "snapshot", "checkout", "loom", "export", "restore", "close"
 )
 
+router.add_api_route("/edit/original-loom", endpoint("loom"), methods=["POST"], include_in_schema=False)
+
 for operation in OPERATIONS:
     router.add_api_route(
         "/edit/" + operation,
