@@ -1186,8 +1186,7 @@ void restoreOtherCities(Shape& shape,const Shape& before,const json& state,const
     for(auto& node:shape.nodes)if(positions.count(node.uid))node.pos=positions.at(node.uid);
 }
 void editRegions(Shape& shape,json& state,const json& req,const Camera& cam,bool apply) {
-    if(apply&&state.value("regionPropagationVersion",0)==3&&state.value("regionAppliedGeometry",json())==regionGeometry(state))return;
-    if(!apply)state.erase("regionAppliedGeometry");
+    if(apply&&state.value("regionPropagationVersion",0)==4&&state.value("regionAppliedGeometry",json())==regionGeometry(state))return;    if(!apply)state.erase("regionAppliedGeometry");
     if(!state.contains("regionBaseline"))state["regionBaseline"]=state["shape"];
     Shape baseline=decode(state["regionBaseline"]);
     for(auto& n:baseline.nodes)n.pos=screen(cam,n.pos);
@@ -1241,8 +1240,7 @@ void editRegions(Shape& shape,json& state,const json& req,const Camera& cam,bool
         state.erase("regionBaseline");
     } else pushOutside(shape,region);
     storeRegions(state,region,cam);
-    if(apply){state["regionAppliedGeometry"]=regionGeometry(state);state["regionPropagationVersion"]=3;}
-    for(auto& n:shape.nodes)n.pos=cam.screenToWorld(n.pos.x,800-n.pos.y);
+    if(apply){state["regionAppliedGeometry"]=regionGeometry(state);state["regionPropagationVersion"]=4;}    for(auto& n:shape.nodes)n.pos=cam.screenToWorld(n.pos.x,800-n.pos.y);
 }
 
 void updateRoutes(Shape& shape,json& state,const json& request) {

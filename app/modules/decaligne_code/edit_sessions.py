@@ -664,9 +664,37 @@ class EditSessions:
             payload.update(op="replace-map", map=state["original"], obstacles=state["obstacles"])
         if operation == "loom" and not state.get("transitNetworks", {}).get("composite"):
             result = run_original_layout(self.core, state)
+        if operation == "apply-feature-edit-batch":
+            # Publish one revision only after all edits and cell solves succeed.
+            working = state
+            cities = set()
+            deleted = []
+            if not body.get("operations"):
+                raise HTTPException(422, "Expected feature edits")
+            for edit in body["operations"]:
+                op = edit["operation"]
+                if op not in ("move-node", "move-region-feature", "reshape-region-feature", "scale-region-feature", "delete-region-feature"):
+                    raise HTTPException(422, "Unknown feature edit")
+                params = {k: v for k, v in edit.items() if k in allowed}
+                if op != "move-node":
+                    original = int(params["featureId"])
+                    index = original - sum(i < original for i in deleted)
+                    if original in deleted:
+                        continue
+                    params["featureId"] = str(index)
+                    cities.add(working["obstacles"]["features"][index]["properties"].get("networkId", ""))
+                    if op == "delete-region-feature":
+                        deleted.append(original)
+                result = self.core({**payload, **params, "state": working, "op": op})
+                working = result["state"]
+            for city in sorted(cities):
+                if any(f["properties"].get("featureKind") == "region" and f["properties"].get("networkId", "") == city
+                       for f in working["obstacles"]["features"]):
+                    result = self.core({**payload, "state": working, "op": "apply-regions", "networkId": city})
+                    working = result["state"]
         else:
             result = self.core(payload)
-        if state.get("transitNetworks",{}).get("composite") and operation in ("replace-path","move-node","add-station","merge-stations","split-station","draw-route","add-route","apply-regions"):
+        if state.get("transitNetworks",{}).get("composite") and operation in ("replace-path","move-node","add-station","merge-stations","split-station","draw-route","add-route","apply-regions","apply-feature-edit-batch"):
             try: mega_layout.validate_edit(result["state"])
             except ValueError as exc: raise HTTPException(422,str(exc)) from exc
         if operation == "loom" and state.get("transitNetworks", {}).get("composite"):

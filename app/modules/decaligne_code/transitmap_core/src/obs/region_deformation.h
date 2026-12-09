@@ -221,17 +221,19 @@ inline double rowValue(const PositionConstraint& row,const std::vector<Point>& d
 // Dual coordinate projection (Hildreth/Dykstra). Each pass is linear in the
 // number of constraints, needs no matrix/solver dependency, and projects the
 // whole connected displacement field instead of locking arbitrary cell nodes.
-inline bool solvePositions(std::vector<Point>& displacement,std::vector<PositionConstraint>& rows,const std::vector<double>& inverseWeight) {
+inline bool solvePositions(std::vector<Point>& displacement,std::vector<PositionConstraint>& rows,const std::vector<double>& inverseWeight,const std::vector<Point>& target) {
     for(auto& row:rows)row.multiplier=0;
-    displacement.assign(inverseWeight.size(),{});
+    displacement=target;
     for(int pass=0;pass<60000;++pass) {
         for(auto& row:rows){double den=dot(row.ca,row.ca)*inverseWeight[row.a]+(row.b>=0?dot(row.cb,row.cb)*inverseWeight[row.b]:0);if(den<1e-20)continue;
-            double next=row.multiplier+(row.rhs-rowValue(row,displacement))/den;if(row.inequality)next=std::max(0.0,next);
+            // Equality rows penalize angular error while allowing clearance to take precedence.
+            const double compliance=row.inequality?0:.01;
+            double next=row.multiplier+(row.rhs-rowValue(row,displacement)-compliance*row.multiplier)/(den+compliance);if(row.inequality)next=std::max(0.0,next);
             double delta=next-row.multiplier;row.multiplier=next;
             displacement[row.a].x+=delta*inverseWeight[row.a]*row.ca.x;displacement[row.a].y+=delta*inverseWeight[row.a]*row.ca.y;
             if(row.b>=0){displacement[row.b].x+=delta*inverseWeight[row.b]*row.cb.x;displacement[row.b].y+=delta*inverseWeight[row.b]*row.cb.y;}
         }
-        if(pass%10==0){double error=0;for(const auto& row:rows){double residual=row.rhs-rowValue(row,displacement);error=std::max(error,row.inequality?std::max(0.0,residual):std::abs(residual));}if(error<2e-6)return true;}
+        if(pass%10==0){double error=0;for(const auto& row:rows){double residual=row.rhs-rowValue(row,displacement);error=std::max(error,row.inequality?std::max(0.0,residual):std::abs(residual-.01*row.multiplier));}if(error<2e-6)return true;}
     }
     return false;
 }
@@ -265,11 +267,67 @@ inline bool separateCrossings(const Shape& before,const Shape& candidate,std::ve
 inline void apply(Shape& shape,const Shape& baseline,const Region& region) {
     shape=baseline;if(shape.nodes.empty())return;
     std::vector<std::vector<Point>> polygons;buildRegionPolygons(region,polygons);
+    if(std::all_of(polygons.begin(),polygons.end(),[&](const auto& polygon){return clearOf(baseline,polygon);}))return;
+    const auto faces=cells(baseline);
+    std::unordered_set<int> movable;
+    bool bounded=true;
+    for(const auto& polygon:polygons) {
+        const Point origin=center(polygon);
+        const FaceInfo* cell=nullptr;
+        for(const auto& face:faces)
+            if(Geometry::pointInPolygon(origin,face.polygon)&&(!cell||face.area<cell->area))cell=&face;
+        if(!cell){bounded=false;continue;}
+        auto fits=[&](double sx,double sy){
+            std::vector<Point> contour;
+            for(auto p:cell->polygon)contour.push_back({origin.x+(p.x-origin.x)*sx,origin.y+(p.y-origin.y)*sy});
+            for(auto p:polygon)if(!Geometry::pointInPolygon(p,contour)&&boundaryDistance(p,contour)>1e-6)return false;
+            for(size_t i=0;i<contour.size();++i)
+                if(segmentIntersectsAnyRegionPolygonInterior(contour[i],contour[(i+1)%contour.size()],{polygon}))return false;
+            return true;
+        };
+
+        double sx=1,sy=1;
+        while(sx<1024&&!fits(sx,sy)){sx*=2;sy*=2;}
+        if(!fits(sx,sy)){bounded=false;continue;}
+        for(int axis=0;axis<2;++axis){
+            double& scale=axis?sy:sx;
+            double lo=1,hi=scale;
+            for(int i=0;i<32;++i){scale=(lo+hi)*.5;if(fits(sx,sy))hi=scale;else lo=scale;}
+            scale=hi>1?hi+1e-5:1;
+        }
+        std::unordered_set<int> boundary(cell->nodeLoop.begin(),cell->nodeLoop.end());
+        std::unordered_set<int> adjacent;
+        for(const auto& face:faces){
+            bool shared=false;
+            for(size_t i=0;i<face.nodeLoop.size();++i)
+                if(boundary.count(face.nodeLoop[i])&&boundary.count(face.nodeLoop[(i+1)%face.nodeLoop.size()]))shared=true;
+            if(shared)adjacent.insert(face.nodeLoop.begin(),face.nodeLoop.end());
+        }
+        for(int i=0;i<int(shape.nodes.size());++i){
+            auto p=baseline.nodes[i].pos;
+            if(boundary.count(i)||Geometry::pointInPolygon(p,cell->polygon)){
+                movable.insert(i);
+                shape.nodes[i].pos={origin.x+(p.x-origin.x)*sx,origin.y+(p.y-origin.y)*sy};
+            }else if(adjacent.count(i)){
+                movable.insert(i);
+                // Taper movement along the neighboring contour toward its far side.
+                double reach=std::sqrt(cell->area),d=boundaryDistance(p,cell->polygon);
+                double weight=std::pow(std::max(0.0,1-d/reach),2);
+                shape.nodes[i].pos={p.x+weight*(p.x-origin.x)*(sx-1),p.y+weight*(p.y-origin.y)*(sy-1)};
+            }
+        }
+    }
+    bool clear=true;
+    for(const auto& polygon:polygons)if(!clearOf(shape,polygon))clear=false;
+    const Shape expanded=shape;
+    const bool expansionSafe=clear&&embeddingSafe(baseline,expanded);
+    std::vector<Point> target;
+    for(size_t i=0;i<shape.nodes.size();++i)target.push_back(sub(shape.nodes[i].pos,baseline.nodes[i].pos));
     std::vector<std::vector<Point>> normals;std::vector<double> radius;
     for(const auto& polygon:polygons){normals.push_back(supportNormals(polygon));auto c=center(polygon);double r=0;for(auto p:polygon)r=std::max(r,std::hypot(p.x-c.x,p.y-c.y));radius.push_back(r);}
     std::vector<double> inverseWeight(baseline.nodes.size());
     for(size_t n=0;n<baseline.nodes.size();++n){double distance=1e30,range=40;for(size_t r=0;r<polygons.size();++r){double d=Geometry::pointInPolygon(baseline.nodes[n].pos,polygons[r])?0:boundaryDistance(baseline.nodes[n].pos,polygons[r]);if(d<distance){distance=d;range=std::max(40.0,radius[r]*.75);}}
-        inverseWeight[n]=1.0/(1.0+std::min(160.0,8.0*distance*distance/(range*range)));
+        inverseWeight[n]=bounded&&!movable.count(n)?0:1.0/(1.0+std::min(160.0,8.0*distance*distance/(range*range)));
     }
     std::vector<int> degree(baseline.nodes.size());for(auto e:baseline.segments){++degree[e.a];++degree[e.b];}
     std::vector<PositionConstraint> directionRows;
@@ -281,7 +339,7 @@ inline void apply(Shape& shape,const Shape& baseline,const Region& region) {
     // Clearance sides are discrete choices. Try the closest side first, then
     // a few consistent outward preferences if incident edges chose conflicting
     // sides. Every attempt uses the same original-direction constraints.
-    for(int preference=0;preference<9&&!accepted;++preference){auto rows=directionRows;std::unordered_set<long long> avoided,separated,isolated;Shape candidate=baseline;
+    for(int preference=0;preference<9&&!accepted;++preference){auto rows=directionRows;std::unordered_set<long long> avoided,separated,isolated;Shape candidate=expanded;
         for(int step=0;step<32;++step){bool added=false;
             for(size_t r=0;r<polygons.size();++r)for(size_t node=0;node<baseline.nodes.size();++node)if(degree[node]==0&&Geometry::pointInPolygon(candidate.nodes[node].pos,polygons[r])&&boundaryDistance(candidate.nodes[node].pos,polygons[r])>1e-6){
                 long long key=(static_cast<long long>(r)<<32)|node;if(!isolated.insert(key).second)continue;Point normal{};double best=1e30;
@@ -300,17 +358,15 @@ inline void apply(Shape& shape,const Shape& baseline,const Region& region) {
                 for(int node:{e.a,e.b})rows.push_back({node,-1,normal,{},bound-dot(baseline.nodes[node].pos,normal),true});added=true;
             }
             added=separateCrossings(baseline,candidate,rows,separated)||added;
-            if(!added){bool clear=true;for(const auto& polygon:polygons)if(!clearOf(candidate,polygon))clear=false;
+            if(!added&&step>0){bool clear=true;for(const auto& polygon:polygons)if(!clearOf(candidate,polygon))clear=false;
                 if(clear&&embeddingSafe(baseline,candidate)){shape=std::move(candidate);accepted=true;}break;
             }
-            std::vector<Point> displacement;if(!solvePositions(displacement,rows,inverseWeight))break;
+            std::vector<Point> displacement;if(!solvePositions(displacement,rows,inverseWeight,target))break;
             for(size_t n=0;n<candidate.nodes.size();++n)candidate.nodes[n].pos={baseline.nodes[n].pos.x+displacement[n].x,baseline.nodes[n].pos.y+displacement[n].y};
         }
     }
+    if(!accepted&&expansionSafe){shape=expanded;return;}
     if(!accepted)throw std::invalid_argument("Region constraints conflict with the existing network; overlapping regions or existing crossings may need adjustment");
-    // Do not fit/subdivide contours after solving: that would change segment
-    // directions and introduce new bends. All existing shape points participate
-    // in the same position solve as stations. Distant points have higher movement
-    // costs, but remain movable when exact incident directions require it.
+
 }
 } // namespace RegionDeformation
