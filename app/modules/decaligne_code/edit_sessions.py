@@ -662,9 +662,7 @@ class EditSessions:
             payload["op"] = "render-geometry"
         if operation == "restore":
             payload.update(op="replace-map", map=state["original"], obstacles=state["obstacles"])
-        if operation == "loom" and os.environ.get("VIZAPI_ORIGINAL_LOOM") == "1":
-            if state.get("transitNetworks", {}).get("composite"):
-                raise HTTPException(422, "Original LOOM baseline is not yet validated for composite networks")
+        if operation == "loom" and not state.get("transitNetworks", {}).get("composite"):
             result = run_original_layout(self.core, state)
         else:
             result = self.core(payload)
