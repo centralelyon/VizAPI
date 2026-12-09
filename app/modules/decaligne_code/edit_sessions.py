@@ -664,7 +664,7 @@ class EditSessions:
             payload.update(op="replace-map", map=state["original"], obstacles=state["obstacles"])
         if operation == "loom" and not state.get("transitNetworks", {}).get("composite"):
             result = run_original_layout(self.core, state)
-        if operation == "apply-feature-edit-batch":
+        elif operation == "apply-feature-edit-batch":
             # Publish one revision only after all edits and cell solves succeed.
             working = state
             cities = set()
