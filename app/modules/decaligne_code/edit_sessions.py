@@ -4,6 +4,7 @@ SQLite compare-and-swap permits multiple VizAPI workers. Core/LOOM work runs
 outside the transaction; a concurrent writer wins at most once. Failed commands
 leave the persisted Shape, style, and revision unchanged.
 """
+from .original_loom import run_original_layout
 from .path_edit import commit_region_preview, replace_path
 from . import timeline, networks, transfers, mega_layout
 from contextlib import contextmanager
@@ -669,7 +670,12 @@ class EditSessions:
             payload["op"] = "render-geometry"
         if operation == "restore":
             payload.update(op="replace-map", map=state["original"], obstacles=state["obstacles"])
-        if operation in ("apply-feature-edit-batch", "commit-region-preview"):
+        # DO NOT CHANGE: VizAPI uses upstream LOOM/OCTI for one network.
+        # Multi-network maps and the standalone VM use the integrated layout.
+        metadata = state.get("transitNetworks", {})
+        if operation == "loom" and len(metadata.get("cities", [])) <= 1 and not metadata.get("composite"):
+            result = run_original_layout(self.core, state)
+        elif operation in ("apply-feature-edit-batch", "commit-region-preview"):
             # Publish one revision only after all edits and cell solves succeed.
             working = state
             cities = set()
