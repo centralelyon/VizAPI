@@ -101,3 +101,41 @@ def replace_path(state, edit):
     state["shapeRevision"] = state.get("shapeRevision", 0) + 1
     for key in ("shapeTraversals", "regionBaseline", "regionAppliedGeometry", "cityRegions"):
         state.pop(key, None)
+
+
+def commit_region_preview(state, preview):
+    """Materialize the canvas polylines, sharing inserted bends across route owners."""
+    shape = state["shape"]
+    nodes = {n["id"]: n for n in shape["nodes"]}
+    edges = {frozenset((e["a"], e["b"])): e for e in shape["segments"]}
+    baselines = state.get("cityRegions", {}).copy()
+    for uid, point in preview["positions"]:
+        set_position(nodes[uid], point, state["transform"])
+    for change in preview["chains"]:
+        old = change["nodeIds"]
+        edge = edges[frozenset(old[:2])]
+        source = [nodes[old[0]]]
+        for point in change["points"]:
+            uid = "n" + str(state["nextId"])
+            state["nextId"] += 1
+            source.append({"id": uid, "position": point})
+        source.append(nodes[old[-1]])
+        for owner in edge["routeIds"]:
+            replace_path(state, {"routeId": owner, "nodeIds": old, "sourceNodes": source})
+
+    cities = set(preview["cities"])
+    for feature in state["obstacles"]["features"]:
+        if feature["properties"].get("networkId", "") in cities:
+            feature.pop("regionDraft", None)
+    # Other cities' saved coordinates follow the same node order as the new graph.
+    state["cityRegions"] = {}
+    for city, saved in baselines.items():
+        if city in cities or "regionBaseline" not in saved:
+            continue
+        old_nodes = {n["id"]: n for n in saved["regionBaseline"]["nodes"]}
+        state["cityRegions"][city] = {"regionBaseline": {
+            **shape, "nodes": [old_nodes.get(n["id"], n) for n in shape["nodes"]]}}
+    if preview["positions"] or preview["chains"]:
+        state["nativeGeometry"] = True
+        state.pop("shapeTraversals", None)
+        state["shapeRevision"] = state.get("shapeRevision", 0) + 1

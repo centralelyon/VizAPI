@@ -678,8 +678,9 @@ json prepareInsertionTopology(const Shape& shape,const json& state) {
         if(layoutCrossing(p,q,r,s,eps,hit)){split(i,hit);split(j,hit);}
         split(i,r);split(i,s);split(j,p);split(j,q);
     }
-    // Region contacts become durable A--contact--B constraints in the graph.
+    // Only applied regions contribute contact vertices to layout operations.
     for(const auto& f:obstacles) {
+        if(f.value("regionDraft", false))continue;
         if(f.value("properties",json::object()).value("featureKind","")!="region")continue;
         if(state.contains("activeRegionNetwork")&&f.value("properties",json::object()).value("networkId",std::string())!=state["activeRegionNetwork"].get<std::string>())continue;
         require(f.at("geometry").at("type")=="Polygon","Drawn region must be a Polygon");
@@ -1048,9 +1049,10 @@ json featureCommands(const json& state,const json& style,const Camera& cam) {
 }
 // Region editing runs in canvas units, just like desktop interaction, then
 // converts back to the map CRS. The view camera is never refitted by a drag.
-Region editableRegions(const json& state,const Camera& cam) {
+Region editableRegions(const json& state,const Camera& cam,bool appliedOnly=false) {
     Region region;
     for(const auto& f:state.at("obstacles").at("features")) {
+        if(appliedOnly && f.value("regionDraft", false))continue;
         if(f.value("properties",json::object()).value("featureKind","")!="region")continue;
         if(state.contains("activeRegionNetwork")&&f.value("properties",json::object()).value("networkId",std::string())!=state["activeRegionNetwork"].get<std::string>())continue;
         require(f.at("geometry").at("type")=="Polygon","Region must be a Polygon");
@@ -1065,131 +1067,10 @@ Region editableRegions(const json& state,const Camera& cam) {
     }
     return region;
 }
-void storeRegions(json& state,const Region& region,const Camera& cam) {
-    int polygon=0;
-    for(auto& f:state["obstacles"]["features"]) {
-        if(state.contains("activeRegionNetwork")&&f.value("properties",json::object()).value("networkId",std::string())!=state["activeRegionNetwork"].get<std::string>())continue;
-        if(f.value("properties",json::object()).value("featureKind","")!="region")continue;
-        std::vector<Point> loop;require(buildRegionPolygonPoints(region,polygon++,loop),"Invalid region boundary");
-        json coords=json::array();for(auto p:loop)coords.push_back(layoutCoordinate(cam.screenToWorld(p.x,800-p.y),state.value("planar",false)));
-        if(coords.front()!=coords.back())coords.push_back(coords.front());
-        f["geometry"]["coordinates"]=json::array({coords});
-    }
-}
-bool strictlyInsideRegion(Point p,const std::vector<Point>& polygon) {
-    if(!Geometry::pointInPolygon(p,polygon))return false;
-    for(size_t i=0;i<polygon.size();++i) {
-        auto a=polygon[i],b=polygon[(i+1)%polygon.size()];
-        double dx=b.x-a.x,dy=b.y-a.y,d=dx*dx+dy*dy;
-        double t=d>1e-12?std::clamp(((p.x-a.x)*dx+(p.y-a.y)*dy)/d,0.0,1.0):0;
-        if(std::hypot(p.x-a.x-t*dx,p.y-a.y-t*dy)<1e-6)return false;
-    }
-    return true;
-}
-void pushOutside(Shape& shape,const Region& region) {
-    std::vector<std::vector<Point>> polygons;buildRegionPolygons(region,polygons);
-    for(auto& node:shape.nodes) {
-        // A zero direction selects the nearest boundary in the desktop helper.
-        // Boundary contacts stay put, avoiding round-trip floating-point drift.
-        for(size_t pass=0;pass<polygons.size()*4+1;++pass) {
-            bool moved=false;
-            for(const auto& polygon:polygons)if(strictlyInsideRegion(node.pos,polygon)) {
-                node.pos=movePointOutsideRegionPolygonsAlongDirection(node.pos,{polygon},{0,0});moved=true;
-            }
-            if(!moved)break;
-        }
-        for(const auto& polygon:polygons)require(!strictlyInsideRegion(node.pos,polygon),"Overlapping regions leave no nearby free position");
-    }
-}
-void alignNearbyRegions(Region& region,const Shape& shape) {
-    // Use the nearest transit direction within 100 canvas units as the local
-    // octilinear frame, then reuse the desktop boundary alignment routine.
-    for(size_t i=0;i<region.segIdx.size();++i) {
-        std::vector<int> loop;buildRegionLoopNodeIndices(region,int(i),loop);
-        if(loop.size()>1&&loop.front()==loop.back())loop.pop_back();
-        double best=100.0,angle=0;
-        for(const auto& route:shape.routes)if(!route.isObstacle)for(int e:route.segmentIndices) {
-            const auto& edge=shape.segments[e];auto a=shape.nodes[edge.a].pos,b=shape.nodes[edge.b].pos;
-            double dx=b.x-a.x,dy=b.y-a.y,len2=dx*dx+dy*dy;if(len2<1e-8)continue;
-            for(int n:loop){auto p=region.nodes[n];double t=std::clamp(((p.x-a.x)*dx+(p.y-a.y)*dy)/len2,0.0,1.0);
-                double d=std::hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
-                if(d<best){best=d;angle=std::remainder(std::atan2(dy,dx),pi/4);}}
-        }
-        Region local;Point origin=region.nodes[loop.front()];
-        auto rotate=[](Point p,double a){return Point{p.x*std::cos(a)-p.y*std::sin(a),p.x*std::sin(a)+p.y*std::cos(a)};};
-        std::vector<int> edges;
-        for(int n:loop){auto p=region.nodes[n];local.nodes.push_back(rotate({p.x-origin.x,p.y-origin.y},-angle));}
-        for(int n=0;n<int(loop.size());++n){edges.push_back(n);local.segments.push_back({n,(n+1)%int(loop.size())});}local.segIdx.push_back(edges);
-        refineRegionToOctilinear(local);
-        for(size_t n=0;n<loop.size();++n){auto p=rotate(local.nodes[n],angle);region.nodes[loop[n]]={origin.x+p.x,origin.y+p.y};}
-    }
-}
-void preserveRegionTopology(const Shape& before,const Shape& after) {
-    // Region Apply only changes positions of existing nodes.
-    require(after.nodes.size()==before.nodes.size(),"Region Apply changed the network node count");
-    require(after.segments.size()==before.segments.size(),"Region Apply changed the segment count");
-    for(size_t i=0;i<before.segments.size();++i)
-        require(before.segments[i].a==after.segments[i].a&&before.segments[i].b==after.segments[i].b,"Region Apply changed a segment connection");
-    const int count=before.nodes.size();
-    std::vector<std::vector<int>> adj(after.nodes.size());
-    for(size_t i=0;i<after.segments.size();++i){const auto& e=after.segments[i];adj[e.a].push_back(i);adj[e.b].push_back(i);}
-    for(size_t n=count;n<adj.size();++n)require(adj[n].size()==2&&!isStationLike(after.nodes[n].type),"Region Apply would create a new junction; move the region and retry");
-    std::map<std::pair<int,int>,int> original;
-    for(size_t i=0;i<before.segments.size();++i){const auto& e=before.segments[i];original[std::minmax(e.a,e.b)]=i;}
-    std::vector<int> parent(after.segments.size(),-1);
-    std::vector<std::set<std::string>> oldRoutes(before.segments.size()),newRoutes(after.segments.size());
-    for(const auto& r:before.routes)for(int e:r.segmentIndices)oldRoutes[e].insert(r.id);
-    for(const auto& r:after.routes)for(int e:r.segmentIndices)newRoutes[e].insert(r.id);
-    std::set<int> retained;
-    for(int n=0;n<count;++n)for(int first:adj[n]) {
-        if(parent[first]>=0)continue;
-        int at=n,e=first;std::vector<int> chain;
-        for(size_t guard=0;guard<=after.segments.size();++guard) {
-            chain.push_back(e);const auto& edge=after.segments[e];at=edge.a==at?edge.b:edge.a;
-            if(at<count)break;
-            e=adj[at][0]==e?adj[at][1]:adj[at][0];
-        }
-        auto it=original.find(std::minmax(n,at));
-        require(at<count&&it!=original.end(),"Region Apply would change network connectivity");
-        require(retained.insert(it->second).second,"Region Apply would duplicate a connection");
-        for(int part:chain){parent[part]=it->second;require(newRoutes[part]==oldRoutes[it->second],"Region Apply would change shared route membership");}
-    }
-    require(retained.size()==before.segments.size(),"Region Apply would remove a connection");
-    auto crosses=[](const Shape& s,const ShapeSegment& a,const ShapeSegment& b){
-        if(a.a==b.a||a.a==b.b||a.b==b.a||a.b==b.b)return false;
-        auto p=s.nodes[a.a].pos,q=s.nodes[a.b].pos,r=s.nodes[b.a].pos,t=s.nodes[b.b].pos;
-        auto cross=[](Point a,Point b,Point c){return (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);};
-        // Projection residuals near collinear contacts are not new crossings.
-        double pq=std::hypot(q.x-p.x,q.y-p.y),rt=std::hypot(t.x-r.x,t.y-r.y);
-        if(pq<1e-8||rt<1e-8)return false;
-        auto opposite=[](double a,double b){return (a>1e-5&&b<-1e-5)||(b>1e-5&&a<-1e-5);};
-        return opposite(cross(p,q,r)/pq,cross(p,q,t)/pq)&&opposite(cross(r,t,p)/rt,cross(r,t,q)/rt);
-    };
-    for(size_t i=0;i<after.segments.size();++i)for(size_t j=i+1;j<after.segments.size();++j) {
-        require(parent[i]>=0&&parent[j]>=0,"Region Apply created an isolated connection");
-        if(crosses(after,after.segments[i],after.segments[j]))
-            require(parent[i]!=parent[j]&&crosses(before,before.segments[parent[i]],before.segments[parent[j]]),"Region Apply would introduce a network crossing; move the region and retry");
-    }
-}
-json regionGeometry(const json& state) {
-    json geometry=json::array();for(const auto& f:state["obstacles"]["features"])if(f.value("properties",json::object()).value("featureKind",std::string())=="region")geometry.push_back(f["geometry"]);return geometry;
-}
-bool cityNode(const Shape& shape,const json& state,int index,const std::string& city) {
-    const auto owners=state.value("transitNetworks",json::object()).value("routes",json::object());
-    for(const auto& route:shape.routes)if(owners.value(route.id,std::string())==city)
-        for(int e:route.segmentIndices)if(shape.segments[e].a==index||shape.segments[e].b==index)return true;
-    return false;
-}
-void restoreOtherCities(Shape& shape,const Shape& before,const json& state,const std::string& city) {
-    std::map<std::string,Point> positions;
-    for(int i=0;i<int(before.nodes.size());++i)if(!cityNode(before,state,i,city))positions[before.nodes[i].uid]=before.nodes[i].pos;
-    for(auto& node:shape.nodes)if(positions.count(node.uid))node.pos=positions.at(node.uid);
-}
 void editRegions(Shape& shape,json& state,const json& req,const Camera& cam,bool apply) {
-    if(apply&&state.value("regionPropagationVersion",0)==4&&state.value("regionAppliedGeometry",json())==regionGeometry(state))return;    if(!apply)state.erase("regionAppliedGeometry");
-    if(!state.contains("regionBaseline"))state["regionBaseline"]=state["shape"];
-    Shape baseline=decode(state["regionBaseline"]);
-    for(auto& n:baseline.nodes)n.pos=screen(cam,n.pos);
+    const auto city = state.at("activeRegionNetwork").get<std::string>();
+    auto& saved = state["cityRegions"][city];
+    if (!saved.contains("regionBaseline")) saved["regionBaseline"] = state["shape"];
     if(!apply) {
         const auto id=identifier(req.at("featureId"));
         auto& features=state["obstacles"]["features"];size_t index=features.size();
@@ -1198,13 +1079,8 @@ void editRegions(Shape& shape,json& state,const json& req,const Camera& cam,bool
         auto& f=features[index];require(f.value("properties",json::object()).value("featureKind","")=="region","Feature is not a region");
         const auto op=req.at("op").get<std::string>();
         if(op=="delete-region-feature") {
-            features.erase(features.begin()+index);shape=baseline;
-            auto remaining=editableRegions(state,cam);pushOutside(shape,remaining);
-            if(remaining.segIdx.empty())state.erase("regionBaseline");
-            for(auto& n:shape.nodes)n.pos=cam.screenToWorld(n.pos.x,800-n.pos.y);
-            return;
-        }
-        for(auto& ring:f["geometry"]["coordinates"]) {
+            features.erase(features.begin() + index);
+        } else for(auto& ring:f["geometry"]["coordinates"]) {
             auto ps=layoutPoints(ring,state.value("planar",false));bool closed=ps.size()>1&&std::hypot(ps.front().x-ps.back().x,ps.front().y-ps.back().y)<1e-9;if(closed)ps.pop_back();
             for(auto& p:ps)p=screen(cam,p);
             if(op=="move-region-feature") {
@@ -1229,18 +1105,58 @@ void editRegions(Shape& shape,json& state,const json& req,const Camera& cam,bool
             ring=json::array();for(auto p:ps)ring.push_back(layoutCoordinate(cam.screenToWorld(p.x,800-p.y),state.value("planar",false)));ring.push_back(ring.front());
         }
     }
-    auto region=editableRegions(state,cam);require(!region.segIdx.empty(),"No region features to apply");
-    shape=baseline;
-    if(apply) {
-        RegionDeformation::apply(shape,baseline,region);
-        std::vector<std::vector<Point>> polygons;buildRegionPolygons(region,polygons);
-        for(const auto& e:shape.segments)
-            if(!state.contains("activeRegionNetwork")||cityNode(shape,state,e.a,state["activeRegionNetwork"].get<std::string>()))require(!segmentIntersectsAnyRegionPolygonInterior(shape.nodes[e.a].pos,shape.nodes[e.b].pos,polygons),"A region still overlaps its cell boundary");
-        preserveRegionTopology(baseline,shape);
-        state.erase("regionBaseline");
-    } else pushOutside(shape,region);
-    storeRegions(state,region,cam);
-    if(apply){state["regionAppliedGeometry"]=regionGeometry(state);state["regionPropagationVersion"]=4;}    for(auto& n:shape.nodes)n.pos=cam.screenToWorld(n.pos.x,800-n.pos.y);
+    // A batch edits boundaries first, then solves once from the original drawing.
+    if (!apply && req.at("op") != "delete-region-feature") return;
+
+    const Shape original = decode(saved["regionBaseline"]);
+    const auto networks = state.value("transitNetworks", json::object());
+    const auto owners = networks.value("routes", json::object());
+    const auto cities = networks.value("cities", json::array());
+    const auto defaultCity = cities.empty() ? city : cities.front().at("id").get<std::string>();
+    std::vector<bool> included(shape.nodes.size()), incident(shape.nodes.size());
+    std::vector<bool> edges(shape.segments.size()), transit(shape.segments.size());
+    for (const auto& route : shape.routes) {
+        const bool selected = owners.value(route.id, defaultCity) == city;
+        for (int i : route.segmentIndices) {
+            const auto& edge = shape.segments[i];
+            incident[edge.a] = incident[edge.b] = true;
+            if (selected) {
+                edges[i] = true;
+                if (!route.isObstacle) transit[i] = true;
+                included[edge.a] = included[edge.b] = true;
+            }
+        }
+    }
+    Shape local;
+    std::vector<int> index(shape.nodes.size());
+    for (size_t i = 0; i < shape.nodes.size(); ++i) {
+        if (!incident[i]) included[i] = city == defaultCity;
+        if (!included[i]) continue;
+        index[i] = local.nodes.size();
+        local.nodes.push_back(original.nodes.at(i));
+        local.nodes.back().pos = screen(cam, original.nodes[i].pos);
+    }
+    // Faces only need the union of transit edges. Line features still take
+    // part in region clearance, but do not divide the map into cells.
+    local.routes.emplace_back();
+    for (size_t i = 0; i < edges.size(); ++i) {
+        if (!edges[i]) continue;
+        if (transit[i]) local.routes.back().segmentIndices.push_back(local.segments.size());
+        local.segments.push_back({index[shape.segments[i].a], index[shape.segments[i].b]});
+    }
+    RegionDeformation::apply(local, editableRegions(state, cam, !apply));
+    for (size_t i = 0; i < shape.nodes.size(); ++i) {
+        if (!included[i]) continue;
+        const Point p = local.nodes[index[i]].pos;
+        const Point before = screen(cam, original.nodes[i].pos);
+        shape.nodes[i].pos = p.x == before.x && p.y == before.y ? original.nodes[i].pos : cam.screenToWorld(p.x, 800-p.y);
+    }
+    if (apply) {
+        for (auto& f : state["obstacles"]["features"])
+            if (f["properties"].value("networkId", std::string()) == city) f.erase("regionDraft");
+    }
+    if (editableRegions(state, cam).segIdx.empty()) state["cityRegions"].erase(city);
+
 }
 
 void updateRoutes(Shape& shape,json& state,const json& request) {
@@ -1442,7 +1358,7 @@ json transitCoreRequest(const json& request) {
     } else if(op=="loom")shape=applyNativeLayout(state,allNetworksLayout(decode(state.at("shape")),state));
     else if(op=="loom-apply")shape=applyNativeLayout(state,request.at("map"));
     else shape=decode(state.at("shape"));
-    if(op!="move-region-feature"&&op!="scale-region-feature"&&op!="reshape-region-feature"&&op!="delete-region-feature"&&op!="apply-regions"&&op!="render-geometry"&&op!="export"&&op!="loom-export"){state.erase("regionBaseline");state.erase("regionAppliedGeometry");state.erase("cityRegions");}
+    if(op!="draw-region-feature"&&op!="move-region-feature"&&op!="scale-region-feature"&&op!="reshape-region-feature"&&op!="delete-region-feature"&&op!="apply-regions"&&op!="render-geometry"&&op!="export"&&op!="loom-export"){state.erase("regionBaseline");state.erase("regionAppliedGeometry");state.erase("cityRegions");}
     auto cam=cameraFor(state);
     if(op=="loom-export")return nativeLayoutInput(shape);
     if(op=="export" || op=="loom-export") {
@@ -1542,10 +1458,7 @@ json transitCoreRequest(const json& request) {
             if(request.contains("featureId")){int index=std::stoi(identifier(request["featureId"]));if(index>=0&&index<int(state["obstacles"]["features"].size()))city=state["obstacles"]["features"][index].value("properties",json::object()).value("networkId",city);}
             state["activeRegionNetwork"]=city;
             if(!state["cityRegions"][city].is_object())state["cityRegions"][city]=json::object();
-            for(const auto& key:{"regionBaseline","regionAppliedGeometry","regionPropagationVersion"}){state.erase(key);if(state["cityRegions"][city].contains(key))state[key]=state["cityRegions"][city][key];}
             editRegions(shape,state,request,cam,op=="apply-regions");
-            restoreOtherCities(shape,before,state,city);
-            for(const auto& key:{"regionBaseline","regionAppliedGeometry","regionPropagationVersion"}){state["cityRegions"][city].erase(key);if(state.contains(key))state["cityRegions"][city][key]=state[key];state.erase(key);}
             state.erase("activeRegionNetwork");
         }
         else edit(shape,op,request,cam);
@@ -1562,19 +1475,11 @@ json transitCoreRequest(const json& request) {
     if(op=="delete-segment"||op=="delete-selection"||op=="delete-node"||op=="trim-route") {
         routeReplacements=separateRoutes(shape,state,affectedRoutes);identities(shape,state);
     }
-    if(op=="draw-line-feature"||op=="draw-region-feature"||op=="draw-route")shape=integrateFeatures(shape,state);
+    if(op=="draw-line-feature"||op=="draw-route")shape=integrateFeatures(shape,state);
     if(op=="draw-region-feature") {
-        const Shape untouched=shape;const auto city=request.value("networkId",std::string());state["activeRegionNetwork"]=city;
-        state["regionBaseline"]=encode(shape,cam,Shape2StyleShape(shape),state);
-        auto region=editableRegions(state,cam);
-        for(auto& n:shape.nodes)n.pos=screen(cam,n.pos);
-        pushOutside(shape,region);
-        for(auto& n:shape.nodes)n.pos=cam.screenToWorld(n.pos.x,800-n.pos.y);
-        restoreOtherCities(shape,untouched,state,city);
-    }
-    if(op=="draw-region-feature") {
-        const auto city=request.value("networkId",std::string());
-        state["cityRegions"][city]["regionBaseline"]=state["regionBaseline"];state.erase("regionBaseline");state.erase("activeRegionNetwork");
+        auto& saved = state["cityRegions"][request.value("networkId", std::string())];
+        if (!saved.contains("regionBaseline")) saved["regionBaseline"] = state["shape"];
+        state["obstacles"]["features"].back()["regionDraft"] = true;
     }
     // Imported line membership is flagged using its persisted obstacle record.
     for(const auto& f:state["obstacles"].value("features",json::array())){auto props=f.value("properties",json::object());auto id=props.value("topologyRouteId",std::string());for(auto& r:shape.routes)if(r.id==id){r.isObstacle=true;r.obstacleKind=ObstacleKind::Line;}}
@@ -1846,11 +1751,35 @@ json transitCoreRequest(const json& request) {
         json obstacle={{"id",std::to_string(i++)},{"name",label},{"properties",props},{"geometry",geometry}};
         if(props.value("featureKind",std::string())=="region"&&geometry.at("type")=="Polygon") {
             auto ps=geometry.at("coordinates").at(0);if(ps.size()>1&&ps.front()==ps.back())ps.erase(ps.end()-1);
-            json vertices=json::array(),edges=json::array();double x=1e30,y=1e30;
-            for(size_t j=0;j<ps.size();++j){auto a=ps[j],b=ps[(j+1)%ps.size()];x=std::min(x,a[0].get<double>());y=std::min(y,a[1].get<double>());vertices.push_back({{"index",j},{"point",a}});edges.push_back({{"index",j},{"from",a},{"to",b},{"center",json::array({(a[0].get<double>()+b[0].get<double>())*.5,(a[1].get<double>()+b[1].get<double>())*.5})}});}
-            obstacle["editHandles"]={{"vertices",vertices},{"edges",edges},{"trash",json::array({x,y})}};
+            obstacle["regionDraft"] = f.value("regionDraft", false);
+            json vertices = json::array(), edges = json::array();
+            double right = ps[0][0], top = ps[0][1];
+            for (size_t j = 0; j < ps.size(); ++j) {
+                const auto& a = ps[j];
+                const auto& b = ps[(j + 1) % ps.size()];
+                right = std::max(right, a[0].get<double>());
+                top = std::min(top, a[1].get<double>());
+                vertices.push_back({{"index", j}, {"point", a}});
+                edges.push_back({{"index", j}, {"from", a}, {"to", b}, {"center", json::array({(a[0].get<double>()+b[0].get<double>())/2, (a[1].get<double>()+b[1].get<double>())/2})}});
+            }
+            obstacle["editHandles"] = {{"vertices", vertices}, {"edges", edges}, {"trash", {right, top}}};
         }
         obstacles.push_back(std::move(obstacle));
+    }
+    // Cache baseline positions in the current camera for previews after an Apply.
+    if (state.contains("cityRegions")) {
+        const auto networks = state.value("transitNetworks", json::object());
+        const auto owners = networks.value("routes", json::object());
+        const auto list = networks.value("cities", json::array());
+        const auto fallback = list.empty() ? request.value("networkId", std::string()) : list.front().at("id").get<std::string>();
+        for (size_t i = 0; i < topology["nodes"].size(); ++i) {
+            auto& n = topology["nodes"][i];
+            auto city = n["routeIds"].empty() ? fallback : owners.value(n["routeIds"][0].get<std::string>(), fallback);
+            const auto& cities = state["cityRegions"];
+            if (!cities.contains(city) || !cities[city].contains("regionBaseline")) continue;
+            const auto& original = cities[city]["regionBaseline"]["nodes"][i];
+            n["regionOriginal"] = point(screen(cam, {original["x"], original["y"]}));
+        }
     }
     return {{"megaPresentation",mega::presentation(state)},{"routeReplacements",routeReplacements},{"spacingScale",spacingScale},{"state",state},{"shape",topology},{"renderGeometries",scenes},{"renderGeometry",scenes.begin().value()},{"obstacles",obstacles},{"bidirectionalRoutes",state["bidirectionalRoutes"]},{"directionalRouteIds",available},{"traversalDiagnostics",state.value("shapeTraversals",json::object()).value("diagnostics",json::array())}};
 }

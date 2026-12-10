@@ -4,9 +4,8 @@ SQLite compare-and-swap permits multiple VizAPI workers. Core/LOOM work runs
 outside the transaction; a concurrent writer wins at most once. Failed commands
 leave the persisted Shape, style, and revision unchanged.
 """
-from .path_edit import replace_path
+from .path_edit import commit_region_preview, replace_path
 from . import timeline, networks, transfers, mega_layout
-from .original_loom import run_original_layout
 from contextlib import contextmanager
 import json
 import logging
@@ -143,7 +142,7 @@ class EditSessions:
         source["transitMapMapId"] = storage.map_identity(source)
         result = self.core({"op": "session", **{k: body[k] for k in ("obstacles", "styles", "style", "bidirectionalRoutes", "deferRender", "inputName") if k in body}, "map": source})
         source["transitMapNetworks"] = result["state"].get("transitNetworks", {})
-        result["state"]["original"] = source
+        result["state"]["original"] = body.get("originalMap", source)
         sid = uuid.uuid4().hex
         checkpoint_id = uuid.uuid4().hex
         now = time.time()
@@ -408,11 +407,19 @@ class EditSessions:
 
     def _apply(self, operation, body):
         if operation == "timeline":
-            if body.get("versionId"):
+            if body.get("versionMap"):
+                document = body["versionMap"]
+                state = self.core({"op":"session","map":document,"deferRender":True})["state"]
+                state["original"] = document
+            elif body.get("versionId"):
                 directory = storage.version_directory(body["participantId"], body["versionId"])
                 _, state = storage.version_state(str(directory))
             else:
                 _, _, state = self.read(body)
+            from . import live_timeline
+            eligible = live_timeline.provider_routes(state) if body.get("realTime", True) else {}
+            if eligible:
+                return live_timeline.build(state,body["geometry"],body["mode"],eligible,body.get("geographical",False))
             return timeline.build(state, body["geometry"], body["mode"])
         if operation == "save-version":
             sid, revision, state = self.read(body)
@@ -662,14 +669,12 @@ class EditSessions:
             payload["op"] = "render-geometry"
         if operation == "restore":
             payload.update(op="replace-map", map=state["original"], obstacles=state["obstacles"])
-        if operation == "loom" and not state.get("transitNetworks", {}).get("composite"):
-            result = run_original_layout(self.core, state)
-        elif operation == "apply-feature-edit-batch":
+        if operation in ("apply-feature-edit-batch", "commit-region-preview"):
             # Publish one revision only after all edits and cell solves succeed.
             working = state
             cities = set()
             deleted = []
-            if not body.get("operations"):
+            if operation == "apply-feature-edit-batch" and not body.get("operations"):
                 raise HTTPException(422, "Expected feature edits")
             for edit in body["operations"]:
                 op = edit["operation"]
@@ -687,14 +692,18 @@ class EditSessions:
                         deleted.append(original)
                 result = self.core({**payload, **params, "state": working, "op": op})
                 working = result["state"]
-            for city in sorted(cities):
-                if any(f["properties"].get("featureKind") == "region" and f["properties"].get("networkId", "") == city
-                       for f in working["obstacles"]["features"]):
-                    result = self.core({**payload, "state": working, "op": "apply-regions", "networkId": city})
-                    working = result["state"]
+            if operation == "commit-region-preview":
+                commit_region_preview(working, body["preview"])
+                result = self.core({**payload, "state": working, "op": "render-geometry"})
+            else:
+                for city in sorted(cities):
+                    if any(f["properties"].get("featureKind") == "region" and f["properties"].get("networkId", "") == city
+                           for f in working["obstacles"]["features"]):
+                        result = self.core({**payload, "state": working, "op": "apply-regions", "networkId": city})
+                        working = result["state"]
         else:
             result = self.core(payload)
-        if state.get("transitNetworks",{}).get("composite") and operation in ("replace-path","move-node","add-station","merge-stations","split-station","draw-route","add-route","apply-regions","apply-feature-edit-batch"):
+        if state.get("transitNetworks",{}).get("composite") and operation in ("replace-path","move-node","add-station","merge-stations","split-station","draw-route","add-route","apply-regions","apply-feature-edit-batch","commit-region-preview"):
             try: mega_layout.validate_edit(result["state"])
             except ValueError as exc: raise HTTPException(422,str(exc)) from exc
         if operation == "loom" and state.get("transitNetworks", {}).get("composite"):
@@ -708,6 +717,8 @@ class EditSessions:
             result["map"]["transitMapMapId"] = storage.map_identity(state["original"])
             with self.connect() as conn:
                 result["map"]["transitMapComments"] = map_comments.exported(conn, sid, state)
+            if body.get("includeOriginal"):
+                result["originalMap"] = state["original"]
             # Export is a snapshot at the requested revision, not a mutation.
             return self.public(result, sid, revision)
         result["state"]["original"] = state["original"]
