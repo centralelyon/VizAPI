@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <stdexcept>
@@ -281,42 +281,31 @@ bool touches(Point a, Point b, const std::vector<Ring> &rings) {
     return false;
 }
 
-// Distances in the dual graph count shared edges, including a split boundary
-// made of several segments. Cells that only meet at a station are not neighbors.
 struct CellGraph {
     std::vector<FaceInfo> faces;
-    std::vector<std::vector<int>> neighbors;
-    std::vector<std::vector<int>> branches;
+    std::vector<std::vector<int>> adjacent, branches;
 
     explicit CellGraph(const Shape &shape)
-        : faces(buildRouteFaces(shape)), neighbors(faces.size()), branches(shape.nodes.size()) {
-        std::map<EdgeKey, int> owners;
-        for (int i = 0; i < int(faces.size()); ++i) {
-            const auto &loop = faces[i].nodeLoop;
+        : faces(buildRouteFaces(shape)), adjacent(shape.nodes.size()), branches(shape.nodes.size()) {
+        std::set<EdgeKey> boundary;
+        for (const auto &face : faces) {
+            const auto &loop = face.nodeLoop;
             for (size_t j = 0; j < loop.size(); ++j) {
-                auto [it, first] = owners.emplace(std::minmax(loop[j], loop[(j + 1) % loop.size()]), i);
-                if (!first && it->second != i) {
-                    neighbors[i].push_back(it->second);
-                    neighbors[it->second].push_back(i);
+                int a = loop[j], b = loop[(j + 1) % loop.size()];
+                if (boundary.emplace(std::minmax(a, b)).second) {
+                    adjacent[a].push_back(b);
+                    adjacent[b].push_back(a);
                 }
             }
         }
         for (const auto &edge : shape.segments) {
-            if (owners.count(std::minmax(edge.a, edge.b)))
+            if (boundary.count(std::minmax(edge.a, edge.b)))
                 continue;
             branches[edge.a].push_back(edge.b);
             branches[edge.b].push_back(edge.a);
         }
     }
 };
-
-void spreadTwoRings(std::vector<int> &depth, const std::vector<std::vector<int>> &adjacent) {
-    for (int layer = 0; layer < 2; ++layer)
-        for (size_t i = 0; i < depth.size(); ++i)
-            if (depth[i] == layer)
-                for (int j : adjacent[i])
-                    depth[j] = std::min(depth[j], layer + 1);
-}
 
 namespace {
 Point add(Point a, Point b) { return {a.x + b.x, a.y + b.y}; }
@@ -456,138 +445,64 @@ void prepareCell(Shape &layout, const Shape &original, const CellGraph &graph, c
     clearsSource(high);
 }
 
-struct CellEdge {
-    std::vector<int> path;
-    Point axis;
-    double span, weight;
-    Point dualA{}, dualB{};
-    Point copyA{}, copyB{};
-};
-
 void propagate(Shape &layout, const Shape &baseline, const CellGraph &graph,
                const std::vector<Placement> &regions) {
     const int n = int(layout.nodes.size());
-    std::vector<int> depth(graph.faces.size(), 3);
+    std::vector<bool> fixed(n);
     for (const auto &region : regions)
         if (region.cell >= 0)
-            depth[region.cell] = 0;
-    spreadTwoRings(depth, graph.neighbors);
+            for (int i : graph.faces[region.cell].nodeLoop)
+                fixed[i] = true;
 
-    std::map<EdgeKey, int> segments;
-    std::vector<std::vector<int>> adjacent(n);
-    std::vector<int> nodeDepth(n, 3);
-    for (size_t i = 0; i < graph.faces.size(); ++i) {
-        const auto &loop = graph.faces[i].nodeLoop;
-        for (size_t j = 0; j < loop.size(); ++j) {
-            int a = loop[j], b = loop[(j + 1) % loop.size()];
-            auto [it, fresh] = segments.emplace(std::minmax(a, b), depth[i]);
-            it->second = std::min(it->second, depth[i]);
-            nodeDepth[a] = std::min(nodeDepth[a], depth[i]);
-            if (fresh) {
-                adjacent[a].push_back(b);
-                adjacent[b].push_back(a);
-            }
-        }
-    }
-    // Every segment outside the neighborhood keeps both endpoints in place.
-    for (const auto &[segment, layer] : segments)
-        if (layer == 3)
-            nodeDepth[segment.first] = nodeDepth[segment.second] = 3;
-    auto junction = [&](int i) { return adjacent[i].size() != 2 || !graph.branches[i].empty(); };
-    std::vector<CellEdge> edges;
-    std::vector<int> count(n);
-    for (int a = 0; a < n; ++a) {
-        if (!junction(a))
-            continue;
-        for (int next : adjacent[a]) {
-            int prev = a, b = next;
-            CellEdge edge{};
-            edge.path.push_back(a);
-            while (true) {
-                auto &layer = segments.at(std::minmax(prev, b));
-                if (layer != 1 && layer != 2)
-                    break;
-                layer = -1; // shared edge is solved once
-                edge.path.push_back(b);
-                if (junction(b))
-                    break;
-                int tail = adjacent[b][0] == prev ? adjacent[b][1] : adjacent[b][0];
-                prev = b;
-                b = tail;
-            }
-            if (edge.path.size() < 2)
-                continue;
-            Point chord = sub(baseline.nodes[b].pos, baseline.nodes[a].pos);
-            edge.span = norm(chord);
-            if (!edge.span) {
-                // A loop attached at one junction follows its translation.
-                edge.axis = {};
-            } else {
-                edge.axis = times(chord, 1 / edge.span);
-                for (size_t i = 1; i < edge.path.size(); ++i) {
-                    Point d = sub(baseline.nodes[edge.path[i]].pos, baseline.nodes[edge.path[i - 1]].pos);
-                    edge.weight += dot(d, d) / (edge.span * edge.span);
-                }
-            }
-            edges.push_back(std::move(edge));
-            ++count[a];
-            ++count[b];
-        }
-    }
+    const auto &adjacent = graph.adjacent;
 
-    // Consensus ADMM. Each edge copy is constrained to its original directed
-    // chord. Scaling its polyline by s changes each segment length by (s-1)*L.
-    // The node update averages incident copies only at free junctions.
-    std::vector<Point> sum(n);
-    for (int pass = 0; !edges.empty() && pass < 12000; ++pass) {
-        std::fill(sum.begin(), sum.end(), Point{});
-        for (auto &e : edges) {
-            int a = e.path.front(), b = e.path.back();
-            Point u = sub(layout.nodes[a].pos, e.dualA), v = sub(layout.nodes[b].pos, e.dualB);
-            double span = (dot(sub(v, u), e.axis) + 2 * e.weight * e.span) / (1 + 2 * e.weight);
-            Point half = times(e.axis, 0.5 * std::max(span, std::min(regionClearance, e.span * 0.01)));
-            Point mid = lerp(u, v, 0.5);
-            e.copyA = sub(mid, half);
-            e.copyB = add(mid, half);
-            sum[a] = add(sum[a], add(e.copyA, e.dualA));
-            sum[b] = add(sum[b], add(e.copyB, e.dualB));
-        }
-        double residual = 0;
+    // For displacement u, the error in a segment's original vector is u[b]-u[a].
+    // Minimize the sum of its squared norms by solving the graph Laplacian
+    // on free stations. Fixed boundary displacements enter the right-hand side.
+    std::vector<Point> shift(n), residual(n), direction(n), product(n);
+    for (int i = 0; i < n; ++i)
+        shift[i] = sub(layout.nodes[i].pos, baseline.nodes[i].pos);
+    double squared = 0;
+    for (int i = 0; i < n; ++i) {
+        if (fixed[i]) continue;
+        for (int j : adjacent[i])
+            residual[i] = add(residual[i], sub(shift[j], shift[i]));
+        squared += dot(residual[i], residual[i]);
+    }
+    direction = residual;
+    const double tolerance = squared * 1e-22;
+    for (int pass = 0; pass < n && squared > tolerance; ++pass) {
+        double curvature = 0;
         for (int i = 0; i < n; ++i) {
-            if (!count[i] || nodeDepth[i] == 0 || nodeDepth[i] == 3)
-                continue;
-            Point p = times(sum[i], 1.0 / count[i]);
-            residual = std::max(residual, norm(sub(p, layout.nodes[i].pos)));
-            layout.nodes[i].pos = p;
+            if (fixed[i]) continue;
+            Point value{};
+            for (int j : adjacent[i])
+                value = add(value, sub(direction[i], direction[j]));
+            product[i] = value;
+            curvature += dot(direction[i], value);
         }
-        for (auto &e : edges) {
-            Point da = sub(e.copyA, layout.nodes[e.path.front()].pos);
-            Point db = sub(e.copyB, layout.nodes[e.path.back()].pos);
-            e.dualA = add(e.dualA, da);
-            e.dualB = add(e.dualB, db);
-            residual = std::max({residual, norm(da), norm(db)});
+        if (curvature <= 0) break;
+        double step = squared / curvature, next = 0;
+        for (int i = 0; i < n; ++i) {
+            shift[i] = add(shift[i], times(direction[i], step));
+            residual[i] = sub(residual[i], times(product[i], step));
+            next += dot(residual[i], residual[i]);
         }
-        if (residual < 1e-9)
-            break;
-        if (pass == 11999)
-            throw std::invalid_argument("Neighboring cell edge directions could not be satisfied");
+        for (int i = 0; i < n; ++i)
+            direction[i] = add(residual[i], times(direction[i], next / squared));
+        squared = next;
     }
-    for (const auto &e : edges) {
-        int a = e.path.front(), b = e.path.back();
-        double scale = e.span ? norm(sub(layout.nodes[b].pos, layout.nodes[a].pos)) / e.span : 1;
-        for (size_t j = 1; j + 1 < e.path.size(); ++j) {
-            int i = e.path[j];
-            Point offset = sub(baseline.nodes[i].pos, baseline.nodes[a].pos);
-            layout.nodes[i].pos = add(layout.nodes[a].pos, times(offset, scale));
-        }
-    }
+    for (int i = 0; i < n; ++i)
+        if (!fixed[i] && !adjacent[i].empty())
+            layout.nodes[i].pos = add(baseline.nodes[i].pos, shift[i]);
+
     // A dead end inside a neighboring cell follows its attachment point.
     std::vector<int> queue;
     std::vector<bool> visited(n);
     for (int i = 0; i < n; ++i)
         if (!adjacent[i].empty()) {
             visited[i] = true;
-            if (nodeDepth[i] == 1 || nodeDepth[i] == 2)
+            if (!fixed[i])
                 queue.push_back(i);
         }
     for (size_t j = 0; j < queue.size(); ++j) {
