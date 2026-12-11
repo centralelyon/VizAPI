@@ -675,7 +675,7 @@ class EditSessions:
         metadata = state.get("transitNetworks", {})
         if operation == "loom" and len(metadata.get("cities", [])) <= 1 and not metadata.get("composite"):
             result = run_original_layout(self.core, state)
-        elif operation in ("apply-feature-edit-batch", "commit-region-preview"):
+        elif operation in ("apply-feature-edit-batch", "optimize-region-preview", "commit-region-preview"):
             # Publish one revision only after all edits and cell solves succeed.
             working = state
             cities = set()
@@ -698,6 +698,29 @@ class EditSessions:
                         deleted.append(original)
                 result = self.core({**payload, **params, "state": working, "op": op})
                 working = result["state"]
+            if operation == "optimize-region-preview":
+                preview = body["preview"]
+                if not preview["cities"]:
+                    raise HTTPException(422, "Select a region to preview")
+                if body.get("renderOnly"):
+                    commit_region_preview(working, preview)
+                    result = self.core({**payload, "op": "render-geometry", "state": working})
+                    return {"frame": self.public(result, sid, revision), "preview": preview}
+                baseline = {n["id"]: [n["x"], n["y"]] for n in working["shape"]["nodes"]}
+                bends = commit_region_preview(working, preview, baseline)
+                before = {n["id"]: n["position"] for n in working["shape"]["nodes"]}
+                for city in preview["cities"]:
+                    result = self.core({**payload, "op": "apply-regions", "state": working,
+                                        "networkId": city, "previewBaseline": baseline})
+                    working = result["state"]
+                after = {n["id"]: n["position"] for n in result["shape"]["nodes"]}
+                inserted = {uid for chain in bends for uid in chain}
+                positions = dict(preview["positions"])
+                positions.update((uid, p) for uid, p in after.items() if uid not in inserted and p != before[uid])
+                for chain, ids in zip(preview["chains"], bends):
+                    chain["points"] = [after[uid] for uid in ids]
+                preview["positions"] = list(positions.items())
+                return {"frame": self.public(result, sid, revision), "preview": preview}
             if operation == "commit-region-preview":
                 commit_region_preview(working, body["preview"])
                 result = self.core({**payload, "state": working, "op": "render-geometry"})

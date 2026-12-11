@@ -1144,7 +1144,17 @@ void editRegions(Shape& shape,json& state,const json& req,const Camera& cam,bool
         if (transit[i]) local.routes.back().segmentIndices.push_back(local.segments.size());
         local.segments.push_back({index[shape.segments[i].a], index[shape.segments[i].b]});
     }
-    RegionDeformation::apply(local, editableRegions(state, cam, !apply));
+    const Region regions = editableRegions(state, cam, !apply);
+    if (req.contains("previewBaseline")) {
+        Shape reference = local;
+        for (auto& n : reference.nodes) {
+            const auto& xy = req.at("previewBaseline").at(n.uid);
+            n.pos = screen(cam, {xy.at(0), xy.at(1)});
+        }
+        RegionDeformation::apply(local, reference, regions);
+    } else {
+        RegionDeformation::apply(local, regions);
+    }
     for (size_t i = 0; i < shape.nodes.size(); ++i) {
         if (!included[i]) continue;
         const Point p = local.nodes[index[i]].pos;

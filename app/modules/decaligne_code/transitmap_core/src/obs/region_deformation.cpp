@@ -323,62 +323,20 @@ Point add(Point a, Point b) { return {a.x + b.x, a.y + b.y}; }
 Point times(Point a, double s) { return {a.x * s, a.y * s}; }
 double norm(Point p) { return std::hypot(p.x, p.y); }
 
-int containingCell(Point p, const CellGraph &graph) {
+int containingCell(Point p, const CellGraph &graph, const Shape &layout) {
     int selected = -1;
+    double best = std::numeric_limits<double>::infinity();
     for (int i = 0; i < int(graph.faces.size()); ++i) {
-        const auto &face = graph.faces[i];
-        if ((selected < 0 || face.area < graph.faces[selected].area) &&
-            (Geometry::pointInPolygon(p, face.polygon) || boundaryDistance(p, face.polygon) < 1e-8))
+        Ring polygon;
+        for (int node : graph.faces[i].nodeLoop)
+            polygon.push_back(layout.nodes[node].pos);
+        double area = std::abs(polygonAreaSigned(polygon));
+        if (area < best && (Geometry::pointInPolygon(p, polygon) || boundaryDistance(p, polygon) < 1e-8)) {
             selected = i;
+            best = area;
+        }
     }
     return selected;
-}
-
-struct EdgeMotion {
-    int a, b;
-    Point direction;
-    double minChange;
-    Point correction{};
-};
-
-// Minimize squared deviations from the propagation targets plus squared
-// segment length changes. Each edge proximal update projects the relative
-// motion onto its original axis and shrinks its longitudinal component.
-// Dykstra corrections retain the other edges' constraints at shared nodes.
-void solveMotion(std::vector<Point> &motion, const std::vector<int> &depth, const Shape &original,
-                 const std::vector<Point> &start, double growth = 0) {
-    std::vector<EdgeMotion> edges;
-    for (const auto &e : original.segments) {
-        if ((depth[e.a] == 0 || depth[e.a] == 3) && (depth[e.b] == 0 || depth[e.b] == 3))
-            continue;
-        Point d = sub(original.nodes[e.b].pos, original.nodes[e.a].pos);
-        double length = norm(d);
-        Point axis = length ? times(d, 1 / length) : Point{};
-        double span = dot(sub(start[e.b], start[e.a]), axis);
-        // Keep a small positive span along the original axis at the trial scale.
-        double minChange = growth ? (std::min(regionClearance, span * 0.01) - span) / growth
-                                  : -std::numeric_limits<double>::infinity();
-        edges.push_back({e.a, e.b, axis, minChange});
-    }
-    for (int pass = 0; pass < 12000; ++pass) {
-        double largest = 0;
-        for (auto &e : edges) {
-            const int a = depth[e.a] == 1 || depth[e.a] == 2;
-            const int b = depth[e.b] == 1 || depth[e.b] == 2;
-            Point relative = add(sub(motion[e.b], motion[e.a]), times(e.correction, a + b));
-            Point projected = times(e.direction, std::max(e.minChange, dot(relative, e.direction) / (1 + a + b)));
-            Point correction = times(sub(relative, projected), 1.0 / (a + b));
-            Point change = sub(correction, e.correction);
-            if (a)
-                motion[e.a] = add(motion[e.a], change);
-            if (b)
-                motion[e.b] = sub(motion[e.b], change);
-            largest = std::max(largest, norm(change));
-            e.correction = correction;
-        }
-        if (largest < 1e-10)
-            return;
-    }
 }
 
 struct Placement {
@@ -411,30 +369,20 @@ bool fits(const Shape &shape, const CellGraph &graph, const Placement &region, s
     return true;
 }
 
-void expand(Shape &layout, const Shape &original, const CellGraph &graph,
-            const std::vector<Placement> &regions) {
-    const auto &region = regions.back();
-    auto fitsRegion = [&](const Placement &r) {
-        return fits(layout, graph, r, original.nodes.size(), original.segments.size());
-    };
-    if (fitsRegion(region))
-        return;
+// The baseline-only caller supplies no drag geometry. Expand just the source
+// cell in that case, before any neighboring vertices are optimized.
+void prepareCell(Shape &layout, const Shape &original, const CellGraph &graph, const Placement &region) {
     if (region.cell < 0)
         throw std::invalid_argument("Region center lies outside the network cells");
-
-    std::vector<int> cellDepth(graph.faces.size(), 3), depth(layout.nodes.size(), 3);
-    cellDepth[region.cell] = 0;
-    spreadTwoRings(cellDepth, graph.neighbors);
+    const auto &loop = graph.faces[region.cell].nodeLoop;
     Ring source;
-    for (int i : graph.faces[region.cell].nodeLoop)
+    std::vector<bool> selected(layout.nodes.size());
+    for (int i : loop) {
         source.push_back(layout.nodes[i].pos);
-    for (size_t i = 0; i < graph.faces.size(); ++i)
-        for (int node : graph.faces[i].nodeLoop)
-            depth[node] = std::min(depth[node], cellDepth[i]);
+        selected[i] = true;
+    }
     for (size_t i = 0; i < original.nodes.size(); ++i)
-        if (Geometry::pointInPolygon(layout.nodes[i].pos, source))
-            depth[i] = 0;
-    spreadTwoRings(depth, graph.branches);
+        selected[i] = selected[i] || Geometry::pointInPolygon(layout.nodes[i].pos, source);
 
     const Point middle = center(source);
     Point pivot = middle;
@@ -462,91 +410,235 @@ void expand(Shape &layout, const Shape &original, const CellGraph &graph,
         }
     }
 
-    std::vector<Point> motion(depth.size()), start;
-    Point reach{};
-    for (Point p : source) {
-        reach.x = std::max(reach.x, std::abs(p.x - pivot.x));
-        reach.y = std::max(reach.y, std::abs(p.y - pivot.y));
-    }
-    for (size_t i = 0; i < depth.size(); ++i) {
-        Point p = layout.nodes[i].pos;
-        start.push_back(p);
-        Point d = sub(p, pivot);
-        if (depth[i] == 0)
-            motion[i] = d;
-        else if (depth[i] < 3)
-            motion[i] = times({std::clamp(d.x, -reach.x, reach.x), std::clamp(d.y, -reach.y, reach.y)},
-                              std::pow(0.25, depth[i]));
-    }
-    const auto target = motion;
-    solveMotion(motion, depth, original, start);
-    double limit = 1e8;
-    for (const auto &e : original.segments) {
-        Point d = sub(start[e.b], start[e.a]);
-        double slope = dot(d, sub(motion[e.b], motion[e.a]));
-        if (slope < 0)
-            limit = std::min(limit, (1 - 1e-9) * dot(d, d) / -slope);
-    }
-    auto setScale = [&](double growth) {
-        for (size_t i = 0; i < start.size(); ++i)
-            layout.nodes[i].pos = add(start[i], times(motion[i], growth));
-    };
-    double low = 0, high = std::min(1.0, limit);
-    for (;;) {
-        setScale(high);
-        if (fitsRegion(region))
-            break;
-        low = high;
-        if (high < limit) {
-            high = std::min(high * 2, limit);
-            continue;
+    std::vector<Point> start;
+    std::vector<int> nodes;
+    for (int i = 0; i < int(selected.size()); ++i)
+        if (selected[i]) {
+            nodes.push_back(i);
+            start.push_back(layout.nodes[i].pos);
         }
-        // At the first compressed edge, redistribute motion among free endpoints.
-        // The source cell and the outer boundary keep their prescribed motion.
-        if (high >= 1e8)
-            throw std::invalid_argument("Region does not fit within its local cell neighborhood");
-        high = std::min(1e8, std::max(1.0, high * 2));
-        motion = target;
-        solveMotion(motion, depth, original, start, high);
-        limit = high;
-        low = 0; // the new displacement field has a different feasible interval
+    auto clearsSource = [&](double scale) {
+        for (size_t i = 0; i < nodes.size(); ++i)
+            layout.nodes[nodes[i]].pos = lerp(pivot, start[i], scale);
+        Ring boundary;
+        for (int i : loop)
+            boundary.push_back(layout.nodes[i].pos);
+        for (Point p : region.ring)
+            if (!Geometry::pointInPolygon(p, boundary))
+                return false;
+        const std::vector<Ring> rings{region.ring};
+        for (int i : nodes)
+            if (touches(layout.nodes[i].pos, region.ring))
+                return false;
+        for (size_t i = 0; i < boundary.size(); ++i)
+            if (touches(boundary[i], boundary[(i + 1) % boundary.size()], rings))
+                return false;
+        for (const auto &seg : original.segments)
+            if (selected[seg.a] && selected[seg.b] &&
+                touches(layout.nodes[seg.a].pos, layout.nodes[seg.b].pos, rings))
+                return false;
+        return true;
+    };
+    double low = 1, high = 2;
+    while (!clearsSource(high)) {
+        low = high;
+        high *= 2;
+        if (high > 1e8)
+            throw std::invalid_argument("Region cannot be cleared within its cell");
     }
     for (int i = 0; i < 40; ++i) {
-        double middle = (low + high) / 2;
-        setScale(middle);
-        if (fitsRegion(region))
-            high = middle;
+        double mid = (low + high) / 2;
+        if (clearsSource(mid))
+            high = mid;
         else
-            low = middle;
+            low = mid;
     }
-    setScale(high);
-    for (const auto &r : regions)
-        if (!fitsRegion(r))
-            throw std::invalid_argument("Expansion would overlap another region");
-    for (const auto &e : original.segments) {
-        Point d = sub(original.nodes[e.b].pos, original.nodes[e.a].pos);
-        Point v = sub(layout.nodes[e.b].pos, layout.nodes[e.a].pos);
-        if (norm(d) == 0 ? norm(v) > 1e-9
-                         : dot(d, v) <= 0 || std::abs(d.x * v.y - d.y * v.x) > 1e-9 * norm(d) * norm(v))
-            throw std::invalid_argument("Local expansion cannot preserve segment directions");
+    clearsSource(high);
+}
+
+struct CellEdge {
+    std::vector<int> path;
+    Point axis;
+    double span, weight;
+    Point dualA{}, dualB{};
+    Point copyA{}, copyB{};
+};
+
+void propagate(Shape &layout, const Shape &baseline, const CellGraph &graph,
+               const std::vector<Placement> &regions) {
+    const int n = int(layout.nodes.size());
+    std::vector<int> depth(graph.faces.size(), 3);
+    for (const auto &region : regions)
+        if (region.cell >= 0)
+            depth[region.cell] = 0;
+    spreadTwoRings(depth, graph.neighbors);
+
+    std::map<EdgeKey, int> segments;
+    std::vector<std::vector<int>> adjacent(n);
+    std::vector<int> nodeDepth(n, 3);
+    for (size_t i = 0; i < graph.faces.size(); ++i) {
+        const auto &loop = graph.faces[i].nodeLoop;
+        for (size_t j = 0; j < loop.size(); ++j) {
+            int a = loop[j], b = loop[(j + 1) % loop.size()];
+            auto [it, fresh] = segments.emplace(std::minmax(a, b), depth[i]);
+            it->second = std::min(it->second, depth[i]);
+            nodeDepth[a] = std::min(nodeDepth[a], depth[i]);
+            if (fresh) {
+                adjacent[a].push_back(b);
+                adjacent[b].push_back(a);
+            }
+        }
+    }
+    // Every segment outside the neighborhood keeps both endpoints in place.
+    for (const auto &[segment, layer] : segments)
+        if (layer == 3)
+            nodeDepth[segment.first] = nodeDepth[segment.second] = 3;
+    auto junction = [&](int i) { return adjacent[i].size() != 2 || !graph.branches[i].empty(); };
+    std::vector<CellEdge> edges;
+    std::vector<int> count(n);
+    for (int a = 0; a < n; ++a) {
+        if (!junction(a))
+            continue;
+        for (int next : adjacent[a]) {
+            int prev = a, b = next;
+            CellEdge edge{};
+            edge.path.push_back(a);
+            while (true) {
+                auto &layer = segments.at(std::minmax(prev, b));
+                if (layer != 1 && layer != 2)
+                    break;
+                layer = -1; // shared edge is solved once
+                edge.path.push_back(b);
+                if (junction(b))
+                    break;
+                int tail = adjacent[b][0] == prev ? adjacent[b][1] : adjacent[b][0];
+                prev = b;
+                b = tail;
+            }
+            if (edge.path.size() < 2)
+                continue;
+            Point chord = sub(baseline.nodes[b].pos, baseline.nodes[a].pos);
+            edge.span = norm(chord);
+            if (!edge.span) {
+                // A loop attached at one junction follows its translation.
+                edge.axis = {};
+            } else {
+                edge.axis = times(chord, 1 / edge.span);
+                for (size_t i = 1; i < edge.path.size(); ++i) {
+                    Point d = sub(baseline.nodes[edge.path[i]].pos, baseline.nodes[edge.path[i - 1]].pos);
+                    edge.weight += dot(d, d) / (edge.span * edge.span);
+                }
+            }
+            edges.push_back(std::move(edge));
+            ++count[a];
+            ++count[b];
+        }
+    }
+
+    // Consensus ADMM. Each edge copy is constrained to its original directed
+    // chord. Scaling its polyline by s changes each segment length by (s-1)*L.
+    // The node update averages incident copies only at free junctions.
+    std::vector<Point> sum(n);
+    for (int pass = 0; !edges.empty() && pass < 12000; ++pass) {
+        std::fill(sum.begin(), sum.end(), Point{});
+        for (auto &e : edges) {
+            int a = e.path.front(), b = e.path.back();
+            Point u = sub(layout.nodes[a].pos, e.dualA), v = sub(layout.nodes[b].pos, e.dualB);
+            double span = (dot(sub(v, u), e.axis) + 2 * e.weight * e.span) / (1 + 2 * e.weight);
+            Point half = times(e.axis, 0.5 * std::max(span, std::min(regionClearance, e.span * 0.01)));
+            Point mid = lerp(u, v, 0.5);
+            e.copyA = sub(mid, half);
+            e.copyB = add(mid, half);
+            sum[a] = add(sum[a], add(e.copyA, e.dualA));
+            sum[b] = add(sum[b], add(e.copyB, e.dualB));
+        }
+        double residual = 0;
+        for (int i = 0; i < n; ++i) {
+            if (!count[i] || nodeDepth[i] == 0 || nodeDepth[i] == 3)
+                continue;
+            Point p = times(sum[i], 1.0 / count[i]);
+            residual = std::max(residual, norm(sub(p, layout.nodes[i].pos)));
+            layout.nodes[i].pos = p;
+        }
+        for (auto &e : edges) {
+            Point da = sub(e.copyA, layout.nodes[e.path.front()].pos);
+            Point db = sub(e.copyB, layout.nodes[e.path.back()].pos);
+            e.dualA = add(e.dualA, da);
+            e.dualB = add(e.dualB, db);
+            residual = std::max({residual, norm(da), norm(db)});
+        }
+        if (residual < 1e-9)
+            break;
+        if (pass == 11999)
+            throw std::invalid_argument("Neighboring cell edge directions could not be satisfied");
+    }
+    for (const auto &e : edges) {
+        int a = e.path.front(), b = e.path.back();
+        double scale = e.span ? norm(sub(layout.nodes[b].pos, layout.nodes[a].pos)) / e.span : 1;
+        for (size_t j = 1; j + 1 < e.path.size(); ++j) {
+            int i = e.path[j];
+            Point offset = sub(baseline.nodes[i].pos, baseline.nodes[a].pos);
+            layout.nodes[i].pos = add(layout.nodes[a].pos, times(offset, scale));
+        }
+    }
+    // A dead end inside a neighboring cell follows its attachment point.
+    std::vector<int> queue;
+    std::vector<bool> visited(n);
+    for (int i = 0; i < n; ++i)
+        if (!adjacent[i].empty()) {
+            visited[i] = true;
+            if (nodeDepth[i] == 1 || nodeDepth[i] == 2)
+                queue.push_back(i);
+        }
+    for (size_t j = 0; j < queue.size(); ++j) {
+        int a = queue[j];
+        Point shift = sub(layout.nodes[a].pos, baseline.nodes[a].pos);
+        for (int b : graph.branches[a])
+            if (!visited[b]) {
+                visited[b] = true;
+                layout.nodes[b].pos = add(baseline.nodes[b].pos, shift);
+                queue.push_back(b);
+            }
     }
 }
-} // namespace
 
-void apply(Shape &shape, const Region &region) {
+void applyRegions(Shape &shape, const Shape &original, const Region &region, bool hasPreview) {
     std::vector<Ring> rings;
     buildRegionPolygons(region, rings);
     if (rings.empty() || shape.nodes.empty())
         return;
-    Shape layout = shape;
-    addFrame(layout);
-    const CellGraph graph(layout);
+    Shape baseline = original;
+    addFrame(baseline);
+    Shape layout = baseline;
+    const CellGraph graph(baseline);
+    if (hasPreview)
+        for (size_t i = 0; i < shape.nodes.size(); ++i)
+            layout.nodes[i].pos = shape.nodes[i].pos;
     std::vector<Placement> regions;
-    for (const auto &ring : rings) {
-        regions.push_back({ring, containingCell(center(ring), graph)});
-        expand(layout, shape, graph, regions);
+    for (const auto &ring : rings)
+        regions.push_back({ring, containingCell(center(ring), graph, layout)});
+    if (!hasPreview) {
+        bool changed = false;
+        for (const auto &r : regions)
+            if (!fits(layout, graph, r, original.nodes.size(), original.segments.size())) {
+                prepareCell(layout, original, graph, r);
+                changed = true;
+            }
+        if (!changed)
+            return;
     }
+    propagate(layout, baseline, graph, regions);
+    for (const auto &r : regions)
+        if (!fits(layout, graph, r, original.nodes.size(), original.segments.size()))
+            throw std::invalid_argument("Region intersects the resulting network");
     for (size_t i = 0; i < shape.nodes.size(); ++i)
         shape.nodes[i].pos = layout.nodes[i].pos;
+}
+} // namespace
+
+void apply(Shape &shape, const Region &region) { applyRegions(shape, shape, region, false); }
+
+void apply(Shape &preview, const Shape &original, const Region &region) {
+    applyRegions(preview, original, region, true);
 }
 } // namespace RegionDeformation

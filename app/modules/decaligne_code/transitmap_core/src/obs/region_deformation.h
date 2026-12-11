@@ -17,4 +17,6 @@ Point sub(Point a, Point b);
 double dot(Point a, Point b);
 double cross(Point a, Point b, Point c);
 void apply(Shape &shape, const Region &region);
+// Preview and original share node and segment indices.
+void apply(Shape &preview, const Shape &original, const Region &region);
 } // namespace RegionDeformation

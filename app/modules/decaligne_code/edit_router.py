@@ -40,7 +40,7 @@ OPERATIONS = (
     "mega-layout", "mega-remove", "station-priorities", "timeline", "session", "evaluation", "upload", "save-version", "move-node", "delete-node", "add-station", "merge-stations",
     "split-station", "split-segment", "delete-segment", "delete-selection", "trim-route", "replace-path", "select-nearby-nodes", "add-route", "append-map", "delete-route", "update-routes",
     "draw-route", "draw-line-feature", "draw-region-feature",
-    "apply-feature-edit-batch", "commit-region-preview", "move-region-feature", "scale-region-feature", "reshape-region-feature", "delete-region-feature", "apply-regions", "move-background-image",
+    "apply-feature-edit-batch", "optimize-region-preview", "commit-region-preview", "move-region-feature", "scale-region-feature", "reshape-region-feature", "delete-region-feature", "apply-regions", "move-background-image",
     "render-geometry", "viewport-geometry", "snapshot", "checkout", "loom", "export", "restore", "close"
 )
 
