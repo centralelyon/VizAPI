@@ -337,6 +337,7 @@ int containingCell(Point p, const CellGraph &graph) {
 struct EdgeMotion {
     int a, b;
     Point direction;
+    double minChange;
     Point correction{};
 };
 
@@ -344,14 +345,20 @@ struct EdgeMotion {
 // segment length changes. Each edge proximal update projects the relative
 // motion onto its original axis and shrinks its longitudinal component.
 // Dykstra corrections retain the other edges' constraints at shared nodes.
-void solveMotion(std::vector<Point> &motion, const std::vector<int> &depth, const Shape &original) {
+void solveMotion(std::vector<Point> &motion, const std::vector<int> &depth, const Shape &original,
+                 const std::vector<Point> &start, double growth = 0) {
     std::vector<EdgeMotion> edges;
     for (const auto &e : original.segments) {
         if ((depth[e.a] == 0 || depth[e.a] == 3) && (depth[e.b] == 0 || depth[e.b] == 3))
             continue;
         Point d = sub(original.nodes[e.b].pos, original.nodes[e.a].pos);
         double length = norm(d);
-        edges.push_back({e.a, e.b, length ? times(d, 1 / length) : Point{}});
+        Point axis = length ? times(d, 1 / length) : Point{};
+        double span = dot(sub(start[e.b], start[e.a]), axis);
+        // Keep a small positive span along the original axis at the trial scale.
+        double minChange = growth ? (std::min(regionClearance, span * 0.01) - span) / growth
+                                  : -std::numeric_limits<double>::infinity();
+        edges.push_back({e.a, e.b, axis, minChange});
     }
     for (int pass = 0; pass < 12000; ++pass) {
         double largest = 0;
@@ -359,7 +366,7 @@ void solveMotion(std::vector<Point> &motion, const std::vector<int> &depth, cons
             const int a = depth[e.a] == 1 || depth[e.a] == 2;
             const int b = depth[e.b] == 1 || depth[e.b] == 2;
             Point relative = add(sub(motion[e.b], motion[e.a]), times(e.correction, a + b));
-            Point projected = times(e.direction, dot(relative, e.direction) / (1 + a + b));
+            Point projected = times(e.direction, std::max(e.minChange, dot(relative, e.direction) / (1 + a + b)));
             Point correction = times(sub(relative, projected), 1.0 / (a + b));
             Point change = sub(correction, e.correction);
             if (a)
@@ -471,7 +478,8 @@ void expand(Shape &layout, const Shape &original, const CellGraph &graph,
             motion[i] = times({std::clamp(d.x, -reach.x, reach.x), std::clamp(d.y, -reach.y, reach.y)},
                               std::pow(0.25, depth[i]));
     }
-    solveMotion(motion, depth, original);
+    const auto target = motion;
+    solveMotion(motion, depth, original, start);
     double limit = 1e8;
     for (const auto &e : original.segments) {
         Point d = sub(start[e.b], start[e.a]);
@@ -488,10 +496,20 @@ void expand(Shape &layout, const Shape &original, const CellGraph &graph,
         setScale(high);
         if (fitsRegion(region))
             break;
-        if (high == limit)
-            throw std::invalid_argument("Region does not fit within its local cell neighborhood");
         low = high;
-        high = std::min(high * 2, limit);
+        if (high < limit) {
+            high = std::min(high * 2, limit);
+            continue;
+        }
+        // At the first compressed edge, redistribute motion among free endpoints.
+        // The source cell and the outer boundary keep their prescribed motion.
+        if (high >= 1e8)
+            throw std::invalid_argument("Region does not fit within its local cell neighborhood");
+        high = std::min(1e8, std::max(1.0, high * 2));
+        motion = target;
+        solveMotion(motion, depth, original, start, high);
+        limit = high;
+        low = 0; // the new displacement field has a different feasible interval
     }
     for (int i = 0; i < 40; ++i) {
         double middle = (low + high) / 2;
