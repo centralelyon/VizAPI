@@ -132,6 +132,9 @@ def prepare(payload):
                     meta.setdefault('modes', {})[r] = graph.get('routeModes', {}).get(r, graph.get('inputType', 'transit'))
             payload['networkId'] = city['id']
             for r,pair in imported_ranges.items(): meta.setdefault('ranges', {}).setdefault(city['prefix']+r, [city['prefix']+n for n in pair])
+            if op == 'append-map' and len(saved.get('cities', [])) == 1:
+                count = saved.get('tierCounts', {}).get(source_city['id'])
+                if count: meta.setdefault('tierCounts', {}).setdefault(city['id'], count)
             for n,level in imported_levels.items(): meta.setdefault('levels', {}).setdefault(city['prefix']+n,level)
             if imported_order and city['id'] not in meta['orders']:
                 meta['orders'][city['id']] = [city['prefix'] + n for n in imported_order]
@@ -145,7 +148,7 @@ def prepare(payload):
             incoming = graph['transitMapNetworks']
             for city in incoming['cities']:
                 if not any(c['id'] == city['id'] for c in meta['cities']): meta['cities'].append(deepcopy(city))
-            for field in ('routes', 'features', 'orders', 'levels', 'modes', 'ranges', 'routeTypes'): meta.setdefault(field, {}).update(incoming.get(field, {}))
+            for field in ('routes', 'features', 'orders', 'levels', 'tierCounts', 'priorityOwners', 'modes', 'ranges', 'routeTypes'): meta.setdefault(field, {}).update(incoming.get(field, {}))
     if op == 'trim-route' and meta.get('modes', {}).get(str(payload['routeId'])) == 'hiking':
         rid = str(payload['routeId'])
         if payload.get('fromNodeId') is None and payload.get('toNodeId') is None:
@@ -158,6 +161,24 @@ def prepare(payload):
         meta['routes'] = {replacements.get(r, r): city for r, city in meta['routes'].items()}
         for field in ('ranges', 'modes', 'routeTypes'):
             if field in meta: meta[field] = {replacements.get(r, r): value for r, value in meta[field].items()}
+    if op == 'station-priorities' and 'priorityGroups' in payload:
+        groups = payload['priorityGroups']
+        city = payload['networkId']
+        members = (meta.get('composite') or {}).get('members', [])
+        scope = set(members if city in members else [city])
+        transit = {r['id'] for r in state['shape']['routes'] if not r.get('isObstacle')}
+        known = {n['id'] for n in state['shape']['nodes'] if n.get('isStation') and transit.intersection(n.get('routeIds', []))
+                 and next((meta['routes'][r] for r in n['routeIds'] if r in meta['routes']), None) in scope}
+        submitted = [node for tiers in groups.values() for tier in tiers for node in tier]
+        if set(groups) != scope or not all(groups.values()) or set(submitted) != known or len(submitted) != len(known):
+            raise HTTPException(422, 'Invalid station priority groups')
+        for owner, tiers in groups.items():
+            meta.setdefault('tierCounts', {})[owner] = len(tiers)
+            for level, tier in enumerate(reversed(tiers), 1):
+                for node in tier:
+                    meta.setdefault('levels', {})[node] = level
+                    meta.setdefault('priorityOwners', {})[node] = owner
+        payload['op'] = op = 'render-geometry'
     if op == 'station-priorities':
         city = payload.get('networkId')
         transit_routes = {r['id'] for r in state['shape']['routes'] if not r.get('isObstacle')}
@@ -265,8 +286,22 @@ def finish(result, payload):
                        'backgroundBounds': {'x':bounds['x']-30,'y':bounds['y']-30,'width':max(60,bounds['width']+60),'height':max(60,bounds['height']+60)},
                        'backgroundOrigin': {'x':bounds['x'] if cities else 0,'y':bounds['y'] if cities else 0},
                        'routeIds': [r['id'] for r in shape['routes'] if not r.get('isObstacle') and r['networkId'] == city['id']],
-                       'priorityTiers': [{'level':level,'rank':index+1,'width':round(40+60*(index+1)/max([n['priority'] for n in stations]+[n['routeCount'] for n in stations]+[1])),'stationIds':[n['id'] for n in stations if n['priority']==level]} for index,level in enumerate(range(max([n['priority'] for n in stations]+[n['routeCount'] for n in stations]+[1]),0,-1))],
                        'stations': [{'id': n['id'], 'name': n.get('name') or n['id'], 'routeCount': n['routeCount'], 'priority': n['priority']} for n in stations]})
+    members = (meta.get('composite') or {}).get('members', [])
+    grouped = {city['id']: [] for city in cities}
+    for city in cities:
+        for station in city['stations']:
+            owner = meta.get('priorityOwners', {}).get(station['id'])
+            target = owner if owner in members and city['id'] in members else city['id']
+            grouped[target].append(station)
+    for city in cities:
+        stations = grouped[city['id']]
+        count = meta.get('tierCounts', {}).get(city['id'], max((n['routeCount'] for n in stations), default=1))
+        count = max([count] + [n['priority'] for n in stations])
+        city['priorityTiers'] = [
+            {'level': level, 'rank': rank, 'width': round(40 + 60 * rank / count),
+             'stationIds': [n['id'] for n in stations if n['priority'] == level]}
+            for rank, level in enumerate(range(count, 0, -1), 1)]
     for obstacle in result.get('obstacles', []):
         obstacle['networkId'] = obstacle.get('properties', {}).get('networkId', default)
     scale = result.get('spacingScale', 1)
